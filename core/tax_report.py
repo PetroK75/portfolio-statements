@@ -42,6 +42,8 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
     rep = TaxReport()
     tx = transactions.copy() if not transactions.empty else pd.DataFrame(
         columns=["account_id", "trade_date", "tx_type", "instrument_key", "quantity", "amount", "currency", "symbol"])
+    if "description" not in tx.columns:
+        tx["description"] = ""
 
     # leave out ISA / SIPP / exempt accounts
     if not wrappers.empty:
@@ -64,8 +66,9 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
     trades = tx[tx["tx_type"].isin(["buy", "sell"])]
     is_opt = trades["instrument_key"].map(lambda k: isinstance(k, str) and (k.startswith("Saxo:OPTION")
                                                                            or option_parts(k) is not None))
-    options = trades[is_opt]
-    trades = trades[~is_opt]
+    is_opt = is_opt.astype(bool).values if len(trades) else []
+    options = trades.loc[is_opt] if len(trades) else trades
+    trades = trades.loc[~is_opt] if len(trades) else trades
     unlinked = trades[trades["instrument_key"].isna() | trades["quantity"].isna()]
     if len(unlinked):
         rep.notes.append(f"{len(unlinked)} share trade(s) couldn't be linked to a security and are left out of "
@@ -120,17 +123,19 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
     xin = tx[(tx["tx_type"] == "transfer_in") & tx["instrument_key"].notna()]
     xout = tx[(tx["tx_type"] == "transfer_out") & tx["instrument_key"].notna()]
     unpaired_out = xout.drop(index=[i for i in paired_out if i in xout.index])
-    unpaired_out = unpaired_out[~unpaired_out["instrument_key"].map(lambda k: str(k).startswith("Saxo:OPTION"))]
-    # tiny crypto withdrawals (< 0.01 units) are staking/network dust adjustments, not transfers
-    dust = unpaired_out["description"].astype(str).str.startswith("Crypto Withdrawal") & \
-        (unpaired_out["quantity"].abs() < 0.01)
-    unpaired_out = unpaired_out[~dust]
+    if not unpaired_out.empty:
+        is_opt = unpaired_out["instrument_key"].map(lambda k: str(k).startswith("Saxo:OPTION")).astype(bool)
+        # tiny crypto withdrawals (< 0.01 units) are staking/network dust adjustments, not transfers
+        dust = (unpaired_out["description"].astype(str).str.startswith("Crypto Withdrawal")
+                & (pd.to_numeric(unpaired_out["quantity"], errors="coerce").abs() < 0.01)).astype(bool)
+        unpaired_out = unpaired_out.loc[~(is_opt | dust).values]
     if len(unpaired_out):
         rep.notes.append(f"{len(unpaired_out)} transfer(s) out with no matching transfer in — shares that left "
                          "the accounts in the app (not treated as a sale).")
     xin = xin.drop(index=[i for i in paired_in if i in xin.index])
     # staking: crypto credits that aren't a move are zero-cost acquisitions (your chosen treatment)
-    staking = xin[xin["description"].astype(str).str.startswith("Crypto Deposit")]
+    staking = xin.loc[xin["description"].astype(str).str.startswith("Crypto Deposit").astype(bool).values] \
+        if len(xin) else xin
     for r in staking.itertuples():
         acq[r.instrument_key].append(Trade(_d(r.trade_date), float(r.quantity), 0.0, "staking (zero cost, as chosen)",
                                            ccy=r.currency or "GBP", amount_ccy=0.0, fx=None))
