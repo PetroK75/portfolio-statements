@@ -21,8 +21,14 @@ _DB_HINTS = [
 ]
 
 
+# The cached engine is keyed on the schema (table names). Streamlit Cloud reloads code
+# without restarting the process, so a new table in an update must give a new key —
+# otherwise the old cached engine is reused and the new table is never created.
+SCHEMA_VERSION = ",".join(sorted(db.ALL_TABLES))
+
+
 @st.cache_resource(show_spinner="Connecting to database…")
-def _engine(url: str):
+def _engine(url: str, schema_version: str):
     return db.make_engine(url)
 
 
@@ -33,7 +39,7 @@ def engine():
         st.error("No database configured. Add `[connections.db] url` to Streamlit Secrets.")
         st.stop()
     try:
-        return _engine(url)
+        return _engine(url, SCHEMA_VERSION)
     except Exception as e:  # show a plain message, never the raw error/URL
         msg = str(e).lower()
         hint = next((h for k, h in _DB_HINTS if k in msg), None)
