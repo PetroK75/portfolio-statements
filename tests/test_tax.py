@@ -163,3 +163,68 @@ def test_transfer_in_takes_quantity_from_statement_and_cost_from_lot():
     d = rep.disposals[0]
     assert d.cost == pytest.approx(45750 * 5000 / 15250) and d.parts[0].rule == "S104 pool"
     assert rep.transfers_needing_cost == ["Example Uranium"]
+
+
+# --------------------------------------------------------------- detailed workings
+from core.tax import losses_carried_forward, YearSummary  # noqa: E402
+from core.tax_report import disposals_table, matching_table, pool_table, proceeds_table, workbook  # noqa: E402
+
+
+def _rep():
+    rates = {"USD": pd.Series([0.80, 0.75], index=pd.to_datetime(["2020-01-01", "2024-06-01"]))}
+    tx = _tx([
+        (1, "2023-05-01", "buy", "US0000000001", 100, -1000, "USD", "AAA", "[1] buy"),     # 0.80 -> £800
+        (1, "2024-06-03", "sell", "US0000000001", -60, 900, "USD", "AAA", "[2] sell"),     # 0.75 -> £675
+        (1, "2024-06-20", "buy", "US0000000001", 20, -320, "USD", "AAA", "[3] buy"),       # 30-day: £240
+        (1, "2024-07-01", "dividend", None, None, 10, "USD", "AAA", "div"),
+    ])
+    return build(tx, pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), rates)
+
+
+def test_disposal_and_proceeds_tables_show_currency_and_rate():
+    rep = _rep()
+    d = disposals_table(rep, "2024/25").iloc[0]
+    assert d["currency"] == "USD" and d["proceeds (ccy)"] == 900 and d["rate GBP/ccy"] == pytest.approx(0.75)
+    assert d["proceeds £"] == pytest.approx(675) and d["rules"] == "30 day + S104 pool"
+    # cost: 20 from the 30-day purchase (£240) + 40 from the pool at £8/share (£320) = £560
+    assert d["allowable cost £"] == pytest.approx(560) and d["gain/loss £"] == pytest.approx(115)
+    p = proceeds_table(rep, "2024/25").iloc[0]
+    assert p["net proceeds (ccy)"] == 900 and p["rate GBP/ccy"] == pytest.approx(0.75)
+
+
+def test_matching_table_lines():
+    m = matching_table(_rep(), "2024/25")
+    thirty = m[m["rule"] == "30 day"].iloc[0]
+    assert thirty["currency"] == "USD" and thirty["cost (ccy)"] == pytest.approx(320)
+    assert thirty["rate GBP/ccy"] == pytest.approx(0.75) and thirty["cost £"] == pytest.approx(240)
+    pool = m[m["rule"] == "S104 pool"].iloc[0]
+    assert pool["quantity"] == 40 and pool["average £/share"] == pytest.approx(8) and pool["cost £"] == pytest.approx(320)
+
+
+def test_pool_history_running_totals():
+    t = pool_table(_rep(), "US0000000001")
+    assert list(t["event"]) == ["acquisition", "disposal"]
+    assert t.iloc[0]["pool quantity"] == 100 and t.iloc[0]["pool cost £"] == pytest.approx(800)
+    assert t.iloc[1]["pool quantity"] == 60 and t.iloc[1]["pool cost £"] == pytest.approx(480)
+
+
+def test_income_lines_have_rate():
+    inc = _rep().income
+    r = inc.iloc[0]
+    assert r["currency"] == "USD" and r["fx"] == pytest.approx(0.75) and r["gbp"] == pytest.approx(7.5)
+
+
+def test_losses_carried_forward():
+    ys = {"2022/23": YearSummary("2022/23", losses=-1000), "2023/24": YearSummary("2023/24", gains=300),
+          "2024/25": YearSummary("2024/25", gains=2000)}
+    lc = losses_carried_forward(ys)
+    assert lc["2022/23"]["losses_cf"] == 1000
+    assert lc["2023/24"]["used"] == 300 and lc["2023/24"]["losses_cf"] == 700
+    assert lc["2024/25"]["net_after_losses"] == 1300 and lc["2024/25"]["losses_cf"] == 0
+
+
+def test_workbook_has_all_sheets():
+    import io, openpyxl
+    wb = openpyxl.load_workbook(io.BytesIO(workbook(_rep(), "2024/25")))
+    assert wb.sheetnames == ["Summary", "Disposals", "Proceeds", "Cost matching", "S104 pools", "Income", "Income summary"]
+    assert wb["Disposals"].max_row == 2 and wb["Cost matching"].max_row == 3

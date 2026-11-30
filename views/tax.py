@@ -9,7 +9,8 @@ import streamlit as st
 
 from core import db, prices
 from core.state import engine
-from core.tax_report import build
+from core.tax_report import (build, disposals_table, matching_table, pool_table, proceeds_table, workbook,
+                              year_end)
 
 st.title("Tax (UK)")
 st.caption("Working figures for Self Assessment, by UK tax year (6 April – 5 April), in GBP at each transaction "
@@ -90,28 +91,49 @@ if not years:
     st.stop()
 year = st.selectbox("Tax year", years)
 
-# ------------------------------------------------------------------ gains
-st.markdown(f"#### Capital gains {year}")
+# ------------------------------------------------------------------ summary
+st.markdown(f"#### Capital gains and losses {year}")
 y = rep.years.get(year)
+lc = rep.losses.get(year, {})
 c1, c2, c3, c4, c5 = st.columns(5)
 c1.metric("Disposals", y.disposals if y else 0)
 c2.metric("Proceeds £", f"{y.proceeds:,.0f}" if y else "0")
 c3.metric("Gains £", f"{y.gains:,.0f}" if y else "0")
 c4.metric("Losses £", f"{y.losses:,.0f}" if y else "0")
 c5.metric("Net £", f"{y.net:,.0f}" if y else "0")
-ds = [d for d in rep.disposals if d.tax_year == year]
-if ds:
-    table = pd.DataFrame([{
-        "date": d.date, "security": rep.names.get(d.security, d.security), "quantity": d.qty,
-        "proceeds £": round(d.proceeds, 2), "cost £": round(d.cost, 2), "gain £": round(d.gain, 2),
-        "matching": "; ".join(f"{p.qty:g} {p.ref} £{p.cost:,.2f}" for p in d.parts)
-                    + (f"; {d.unmatched_qty:g} UNMATCHED" if d.unmatched_qty else ""),
-    } for d in ds])
-    st.dataframe(table, hide_index=True, width="stretch")
-    st.download_button("Download disposals (CSV)", table.to_csv(index=False).encode(),
-                       file_name=f"disposals_{year.replace('/', '-')}.csv", mime="text/csv")
-else:
+d1, d2, d3 = st.columns(3)
+d1.metric("Losses brought forward £", f"{lc.get('losses_bf', 0):,.0f}")
+d2.metric("Net gain after losses £", f"{lc.get('net_after_losses', 0):,.0f}")
+d3.metric("Losses carried forward £", f"{lc.get('losses_cf', 0):,.0f}")
+st.caption("Gains and losses are shown separately; net losses carry forward and are set against later net gains "
+           "(before the annual exempt amount). Losses must have been reported to HMRC to be usable.")
+st.download_button("⬇ Download the full workings for this tax year (Excel)", workbook(rep, year),
+                   file_name=f"tax_{year.replace('/', '-')}.xlsx",
+                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
+
+money = {c: st.column_config.NumberColumn(format="%.2f") for c in
+         ("proceeds (ccy)", "proceeds £", "allowable cost £", "gain/loss £", "net proceeds (ccy)", "net proceeds £",
+          "cost (ccy)", "cost £", "pool cost £", "amount_ccy", "gbp")}
+rate = {c: st.column_config.NumberColumn(format="%.6f") for c in ("rate GBP/ccy", "fx", "average £/share")}
+
+st.markdown("##### Disposals")
+dt = disposals_table(rep, year)
+if dt.empty:
     st.caption("No disposals in this tax year.")
+else:
+    st.dataframe(dt, hide_index=True, width="stretch", column_config={**money, **rate})
+    st.markdown("##### Proceeds, sale by sale")
+    st.caption("Net of dealing costs, converted at the GBP rate on the sale date.")
+    st.dataframe(proceeds_table(rep, year), hide_index=True, width="stretch", column_config={**money, **rate})
+    st.markdown("##### Allowable cost: how each sale was matched")
+    st.caption("Same-day and 30-day matches show the acquisitions used (original currency, rate on the purchase "
+               "date, GBP). Section 104 matches use the pool's average cost at the time of the sale.")
+    st.dataframe(matching_table(rep, year), hide_index=True, width="stretch", column_config={**money, **rate})
+
+    st.markdown("##### Section 104 pool history")
+    sold = sorted({d.security for d in rep.disposals if d.tax_year == year}, key=lambda k: str(rep.names.get(k, k)))
+    pick = st.selectbox("Security", sold, format_func=lambda k: str(rep.names.get(k, k)))
+    st.dataframe(pool_table(rep, pick, year_end(year)), hide_index=True, width="stretch", column_config={**money, **rate})
 
 # ------------------------------------------------------------------ income
 st.markdown(f"#### Income {year}")
@@ -121,13 +143,13 @@ if inc.empty:
 else:
     summary = inc.groupby("kind", as_index=False)["gbp"].sum().rename(columns={"gbp": "GBP"})
     st.dataframe(summary.round(2), hide_index=True, width="stretch")
-    with st.expander("By currency"):
-        st.dataframe(inc.groupby(["kind", "currency"], as_index=False)[["amount_ccy", "gbp"]].sum().round(2),
-                     hide_index=True, width="stretch")
+    st.markdown("##### Income, item by item")
+    st.dataframe(inc.drop(columns=["tax_year"]).sort_values("date"), hide_index=True, width="stretch",
+                 column_config={**money, **rate})
 
-# ------------------------------------------------------------------ pools
-with st.expander("Section 104 pools now"):
+# ------------------------------------------------------------------ pools now
+with st.expander("Section 104 pools now (all securities)"):
     pools = pd.DataFrame([{"security": rep.names.get(k, k), "quantity": q, "pool cost £": round(c, 2),
-                           "average £": round(c / q, 4) if q else None}
+                           "average £/share": round(c / q, 6) if q else None}
                           for k, (q, c) in rep.pools.items() if abs(q) > 1e-9])
     st.dataframe(pools, hide_index=True, width="stretch") if not pools.empty else st.caption("No open pools.")

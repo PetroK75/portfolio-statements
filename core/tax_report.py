@@ -9,7 +9,8 @@ from typing import Dict, List
 import pandas as pd
 
 from core.automap import option_parts
-from core.tax import Disposal, Trade, match_security, summarise, tax_year, to_gbp
+from core.tax import (Disposal, Trade, gbp_rate, losses_carried_forward, match_security, summarise,
+                      tax_year, to_gbp)
 
 INCOME_TYPES = {"dividend": "Dividends", "withholding_tax": "Foreign tax withheld", "interest": "Interest"}
 
@@ -23,6 +24,8 @@ class TaxReport:
     notes: List[str] = field(default_factory=list)
     names: Dict[str, str] = field(default_factory=dict)
     transfers_needing_cost: List[str] = field(default_factory=list)
+    pool_history: Dict[str, List[dict]] = field(default_factory=dict)   # security -> S104 events
+    losses: Dict[str, dict] = field(default_factory=dict)               # tax year -> carry-forward working
 
 
 def _d(x) -> date:
@@ -72,10 +75,9 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
         if v is None:
             continue
         ref = str(getattr(r, "description", "") or "")[:40]
-        if r.quantity > 0:
-            acq[r.instrument_key].append(Trade(d, abs(r.quantity), v, ref))
-        else:
-            disp[r.instrument_key].append(Trade(d, abs(r.quantity), v, ref))
+        tr = Trade(d, abs(r.quantity), v, ref, ccy=r.currency or "GBP", amount_ccy=abs(r.amount),
+                   fx=gbp_rate(r.currency, d, rates))
+        (acq if r.quantity > 0 else disp)[r.instrument_key].append(tr)
         if isinstance(getattr(r, "symbol", None), str):
             rep.names.setdefault(r.instrument_key, r.symbol)
 
@@ -105,7 +107,8 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
                     rep.notes.append(f"Couldn't infer the quantity of opening lot '{r.description}'.")
                     continue
             label = f"opening lot ({'rebased ' if r.basis == 'rebased' else ''}{_d(r.lot_date):%d %b %Y})"
-            acq[r.instrument_key].append(Trade(_d(r.lot_date), float(q), float(r.gbp_cost), label))
+            acq[r.instrument_key].append(Trade(_d(r.lot_date), float(q), float(r.gbp_cost), label,
+                                               ccy="GBP", amount_ccy=float(r.gbp_cost), fx=1.0))
             rep.names.setdefault(r.instrument_key, r.description)
 
     lot_keys = set(lots["instrument_key"].dropna()) if not lots.empty else set()
@@ -119,12 +122,14 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
         res, pool = match_security(sec, acq.get(sec, []), disp.get(sec, []))
         rep.disposals.extend(res)
         rep.pools[sec] = (pool.qty, pool.cost)
+        rep.pool_history[sec] = pool.history
         for d in res:
             if d.unmatched_qty:
                 rep.notes.append(f"{rep.names.get(sec, sec)}: {d.unmatched_qty:g} sold on {d.date:%d %b %Y} with no "
                                  "known acquisition — cost missing (add an opening lot).")
     rep.disposals.sort(key=lambda d: (d.date, d.security))
     rep.years = summarise(rep.disposals)
+    rep.losses = losses_carried_forward(rep.years)
 
     # ---- income
     inc = tx[tx["tx_type"].isin(INCOME_TYPES)]
@@ -132,9 +137,129 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
     for r in inc.itertuples():
         d = _d(r.trade_date)
         v = gbp(r.amount, r.currency, d)
-        rows.append({"tax_year": tax_year(d), "kind": INCOME_TYPES[r.tx_type], "currency": r.currency,
-                     "amount_ccy": r.amount, "gbp": v})
-    rep.income = pd.DataFrame(rows, columns=["tax_year", "kind", "currency", "amount_ccy", "gbp"])
+        rows.append({"tax_year": tax_year(d), "date": d, "kind": INCOME_TYPES[r.tx_type],
+                     "security": (getattr(r, "symbol", None) or "") if isinstance(getattr(r, "symbol", None), str) else "",
+                     "description": str(getattr(r, "description", "") or "")[:80],
+                     "currency": r.currency, "amount_ccy": r.amount, "fx": gbp_rate(r.currency, d, rates), "gbp": v})
+    rep.income = pd.DataFrame(rows, columns=["tax_year", "date", "kind", "security", "description", "currency",
+                                             "amount_ccy", "fx", "gbp"])
     if missing_fx:
         rep.notes.append(f"No GBP rate for {', '.join(sorted(missing_fx))} on some dates; those rows are left out.")
     return rep
+
+
+# --------------------------------------------------------------------------- #
+# Detailed tables for one tax year (what the tab shows and the Excel contains)
+# --------------------------------------------------------------------------- #
+def disposals_table(rep: TaxReport, year: str) -> pd.DataFrame:
+    rows = []
+    for d in rep.disposals:
+        if d.tax_year != year:
+            continue
+        ccys = {t.ccy for t in d.trades}
+        one = len(ccys) == 1
+        amt = sum(t.amount_ccy or 0 for t in d.trades) if one else None
+        rows.append({
+            "date": d.date, "security": rep.names.get(d.security, d.security), "quantity": d.qty,
+            "currency": next(iter(ccys)) if one else "mixed",
+            "proceeds (ccy)": round(amt, 2) if amt is not None else None,
+            "rate GBP/ccy": round(d.proceeds / amt, 6) if amt else None,
+            "proceeds £": round(d.proceeds, 2), "allowable cost £": round(d.cost, 2), "gain/loss £": round(d.gain, 2),
+            "rules": " + ".join(dict.fromkeys(p.rule for p in d.parts)) + (" + UNMATCHED" if d.unmatched_qty else ""),
+        })
+    return pd.DataFrame(rows)
+
+
+def matching_table(rep: TaxReport, year: str) -> pd.DataFrame:
+    rows = []
+    for d in rep.disposals:
+        if d.tax_year != year:
+            continue
+        sec = rep.names.get(d.security, d.security)
+        for p in d.parts:
+            if p.rule == "S104 pool":
+                rows.append({"disposal date": d.date, "security": sec, "rule": p.rule, "acquired": "S104 pool",
+                             "quantity": p.qty, "currency": "GBP", "cost (ccy)": None, "rate GBP/ccy": None,
+                             "average £/share": round(p.pool_avg, 6) if p.pool_avg else None, "cost £": round(p.cost, 2)})
+                continue
+            day_qty = sum(t.qty for t in p.acq_trades) or 1.0
+            share = p.qty / day_qty
+            for t in p.acq_trades:
+                rows.append({"disposal date": d.date, "security": sec, "rule": p.rule, "acquired": t.date.isoformat(),
+                             "quantity": round(t.qty * share, 6), "currency": t.ccy,
+                             "cost (ccy)": round((t.amount_ccy or 0) * share, 2) if t.amount_ccy is not None else None,
+                             "rate GBP/ccy": round(t.fx, 6) if t.fx else None,
+                             "average £/share": round(t.gbp / t.qty, 6) if t.qty else None,
+                             "cost £": round(t.gbp * share, 2)})
+        if d.unmatched_qty:
+            rows.append({"disposal date": d.date, "security": sec, "rule": "UNMATCHED (cost missing)", "acquired": "",
+                         "quantity": d.unmatched_qty, "currency": None, "cost (ccy)": None, "rate GBP/ccy": None,
+                         "average £/share": None, "cost £": 0.0})
+    return pd.DataFrame(rows)
+
+
+def proceeds_table(rep: TaxReport, year: str) -> pd.DataFrame:
+    rows = []
+    for d in rep.disposals:
+        if d.tax_year != year:
+            continue
+        for t in d.trades:
+            rows.append({"date": t.date, "security": rep.names.get(d.security, d.security), "quantity": t.qty,
+                         "currency": t.ccy, "net proceeds (ccy)": round(t.amount_ccy, 2) if t.amount_ccy is not None else None,
+                         "rate GBP/ccy": round(t.fx, 6) if t.fx else None, "net proceeds £": round(t.gbp, 2),
+                         "reference": t.ref})
+    return pd.DataFrame(rows)
+
+
+def pool_table(rep: TaxReport, security: str, upto: date = None) -> pd.DataFrame:
+    rows = []
+    for e in rep.pool_history.get(security, []):
+        if upto and e["date"] > upto:
+            break
+        rows.append({"date": e["date"], "event": e["event"], "quantity": round(e["qty"], 6),
+                     "cost £": round(e["cost"], 2), "pool quantity": round(e["pool_qty"], 6),
+                     "pool cost £": round(e["pool_cost"], 2),
+                     "average £/share": round(e["pool_cost"] / e["pool_qty"], 6) if e["pool_qty"] else None,
+                     "reference": e.get("ref", "")})
+    return pd.DataFrame(rows)
+
+
+def year_end(year: str) -> date:
+    return date(int(year[:4]) + 1, 4, 5)
+
+
+def workbook(rep: TaxReport, year: str) -> bytes:
+    """Excel workbook for one tax year: summary, disposals, proceeds, matching,
+    S104 pools (for securities sold that year) and income."""
+    import io
+    buf = io.BytesIO()
+    y = rep.years.get(year)
+    lc = rep.losses.get(year, {})
+    summary = pd.DataFrame([
+        ("Tax year", year), ("Disposals", y.disposals if y else 0), ("Proceeds £", round(y.proceeds, 2) if y else 0),
+        ("Allowable costs £", round(y.cost, 2) if y else 0), ("Gains £", round(y.gains, 2) if y else 0),
+        ("Losses £", round(y.losses, 2) if y else 0), ("Net gain/loss £", round(y.net, 2) if y else 0),
+        ("Losses brought forward £", round(lc.get("losses_bf", 0), 2)),
+        ("Losses used £", round(lc.get("used", 0), 2)),
+        ("Net gain after losses £", round(lc.get("net_after_losses", 0), 2)),
+        ("Losses carried forward £", round(lc.get("losses_cf", 0), 2)),
+        ("Note", "Working figures, not tax advice. Before the annual exempt amount."),
+    ], columns=["item", "value"])
+    inc = rep.income[rep.income["tax_year"] == year].drop(columns=["tax_year"])
+    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+        summary.to_excel(xw, sheet_name="Summary", index=False)
+        disposals_table(rep, year).to_excel(xw, sheet_name="Disposals", index=False)
+        proceeds_table(rep, year).to_excel(xw, sheet_name="Proceeds", index=False)
+        matching_table(rep, year).to_excel(xw, sheet_name="Cost matching", index=False)
+        sold = sorted({d.security for d in rep.disposals if d.tax_year == year})
+        pools = []
+        for sec in sold:
+            t = pool_table(rep, sec, year_end(year))
+            if not t.empty:
+                t.insert(0, "security", rep.names.get(sec, sec))
+                pools.append(t)
+        (pd.concat(pools) if pools else pd.DataFrame()).to_excel(xw, sheet_name="S104 pools", index=False)
+        inc.to_excel(xw, sheet_name="Income", index=False)
+        (inc.groupby("kind", as_index=False)["gbp"].sum() if not inc.empty else pd.DataFrame()).to_excel(
+            xw, sheet_name="Income summary", index=False)
+    return buf.getvalue()
