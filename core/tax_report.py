@@ -22,6 +22,7 @@ class TaxReport:
     income: pd.DataFrame = field(default_factory=pd.DataFrame)      # tax_year, kind, currency, amount_ccy, gbp
     notes: List[str] = field(default_factory=list)
     names: Dict[str, str] = field(default_factory=dict)
+    transfers_needing_cost: List[str] = field(default_factory=list)
 
 
 def _d(x) -> date:
@@ -78,6 +79,11 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
         if isinstance(getattr(r, "symbol", None), str):
             rep.names.setdefault(r.instrument_key, r.symbol)
 
+    # ---- transfers in (quantity known from the statement; cost comes from an opening lot)
+    xfers = tx[(tx["tx_type"] == "transfer_in") & tx["instrument_key"].notna()]
+    xfer_qty = xfers.groupby("instrument_key")["quantity"].sum().to_dict() if not xfers.empty else {}
+    xfer_name = {r.instrument_key: (r.symbol or r.instrument_key) for r in xfers.itertuples()} if not xfers.empty else {}
+
     # ---- opening lots (e.g. rebased 5 Apr 2017 values of transferred holdings)
     held = positions.groupby("instrument_key")["quantity"].sum().to_dict() if not positions.empty else {}
     if not positions.empty:
@@ -89,6 +95,8 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
                 rep.notes.append(f"Opening lot '{r.description}' isn't linked to a security yet.")
                 continue
             q = r.quantity if pd.notna(r.quantity) and r.quantity else None
+            if q is None and xfer_qty.get(r.instrument_key):   # quantity of the transfer in
+                q = float(xfer_qty[r.instrument_key])
             if q is None:   # infer: later sales + still held - bought in the statements
                 sold = sum(t.qty for t in disp.get(r.instrument_key, []))
                 bought = sum(t.qty for t in acq.get(r.instrument_key, []))
@@ -99,6 +107,13 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
             label = f"opening lot ({'rebased ' if r.basis == 'rebased' else ''}{_d(r.lot_date):%d %b %Y})"
             acq[r.instrument_key].append(Trade(_d(r.lot_date), float(q), float(r.gbp_cost), label))
             rep.names.setdefault(r.instrument_key, r.description)
+
+    lot_keys = set(lots["instrument_key"].dropna()) if not lots.empty else set()
+    needed = [xfer_name[k] for k in xfer_qty if k not in lot_keys]
+    if needed:
+        rep.notes.append(f"{len(needed)} transfer(s) in have no cost yet (add an opening lot): "
+                         + ", ".join(str(n) for n in sorted(needed)[:12]) + ("…" if len(needed) > 12 else ""))
+    rep.transfers_needing_cost = needed
 
     for sec in sorted(set(acq) | set(disp)):
         res, pool = match_security(sec, acq.get(sec, []), disp.get(sec, []))

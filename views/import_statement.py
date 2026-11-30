@@ -3,6 +3,8 @@ until the confirm button is pressed, and the raw file is never stored."""
 from __future__ import annotations
 
 import hashlib
+import io
+import re
 
 import pandas as pd
 import streamlit as st
@@ -14,7 +16,65 @@ from core.state import engine
 st.title("Import statement")
 st.caption("Statements are parsed by local code in this app. Nothing is sent to an external service.")
 
-up = st.file_uploader("Statement file", type=["csv", "txt", "pdf", "xlsx", "xls"])
+up = st.file_uploader("Statement file (or your opening cost lots CSV)", type=["csv", "txt", "pdf", "xlsx", "xls"])
+
+def _is_lots_file(raw: bytes) -> bool:
+    head = raw[:300].decode("utf-8-sig", errors="replace").lower()
+    return head.startswith("date,gbp_cost,basis")
+
+
+def _suggest(lot_text: str, candidates: dict) -> str:
+    """Best security for a lot: shared words (4+ letters) between the lot's text and the name."""
+    words = {w for w in re.findall(r"[A-Z]{4,}", lot_text.upper()) if w not in STOP}
+    best, score = None, 0
+    for key, name in candidates.items():
+        n = re.sub(r"[^A-Z]", "", str(name).upper())
+        sc = sum(len(w) for w in words if w in n)
+        if sc > score:
+            best, score = key, sc
+    return best
+
+
+STOP = {"FUND", "CORP", "PLC", "INC", "HOLDING", "HOLDINGS", "VALUE", "MARKET", "PURCHASE", "ORIGINAL",
+        "REBASED", "APRIL", "QUANTITY", "LATER", "SOLD", "COST", "CURRENT", "BOND", "EQUITY", "CLASS", "SHARES"}
+
+if up is not None and _is_lots_file(up.getvalue()):
+    # opening cost lots for holdings brought in from elsewhere (e.g. rebased 5 April 2017 values)
+    st.subheader("Opening cost lots")
+    df = pd.read_csv(io.BytesIO(up.getvalue()), comment="#")
+    tx_all = db.all_transactions(engine())
+    pos_all = db.current_positions(engine())
+    cands = {}
+    if not tx_all.empty:
+        x = tx_all[tx_all["tx_type"] == "transfer_in"].dropna(subset=["instrument_key"])
+        cands.update({r.instrument_key: r.symbol or r.instrument_key for r in x.itertuples()})
+    if not pos_all.empty and not cands:
+        cands.update({r.instrument_key: r.description for r in pos_all.drop_duplicates("instrument_key").itertuples()})
+    if not cands:
+        st.warning("Import the statement first, so the lots can be linked to securities.")
+        st.stop()
+    rows = pd.DataFrame({
+        "lot_date": pd.to_datetime(df["date"]).dt.date, "gbp_cost": df["gbp_cost"].astype(float),
+        "basis": df["basis"].str.lower(), "description": df["instrument_description"],
+        "quantity": pd.to_numeric(df.get("quantity"), errors="coerce"), "notes": df.get("notes"),
+    })
+    rows["instrument_key"] = [_suggest(f"{d} {n}", cands) for d, n in zip(rows["description"], rows["notes"].fillna(""))]
+    st.caption("Each lot is matched to a transferred-in security by name (and your notes). Check the matches, "
+               "change any that are wrong, then save.")
+    labels = {k: f"{v}" for k, v in cands.items()}
+    ed = st.data_editor(rows, hide_index=True, width="stretch", key="lots_import",
+                        column_config={"instrument_key": st.column_config.SelectboxColumn(
+                            "security", options=list(labels), format_func=lambda k: str(labels.get(k, k)))},
+                        disabled=["lot_date", "gbp_cost", "basis", "description"])
+    if st.button("Save opening lots", type="primary"):
+        existing = db.read_table(engine(), db.opening_lots)
+        if not existing.empty:   # replace lots with the same description and date
+            keep = ~existing.set_index(["description", "lot_date"]).index.isin(
+                list(zip(ed["description"], ed["lot_date"])))
+            existing = existing[keep]
+        db.replace_rows(engine(), db.opening_lots, pd.concat([existing, ed], ignore_index=True))
+        st.success(f"Saved {len(ed)} opening lot(s). The Tax (UK) tab now uses them.")
+    st.stop()
 
 if up is None:
     st.session_state.pop("parsed", None)

@@ -149,3 +149,17 @@ def test_report_opening_lot_quantity_inferred():
     d = rep.disposals[0]
     assert d.cost == pytest.approx(3000) and d.gain == pytest.approx(0)    # 300/500 x £5,000
     assert rep.pools["JE0000000001"][0] == pytest.approx(200) and rep.pools["JE0000000001"][1] == pytest.approx(2000)
+
+
+def test_transfer_in_takes_quantity_from_statement_and_cost_from_lot():
+    tx = _tx([
+        (1, "2022-12-21", "transfer_in", "JE0000000001", 15250, 0.0, "GBP", "Example Mining", ""),
+        (1, "2024-06-01", "sell", "JE0000000001", -5000, 20000, "GBP", "Example Mining", ""),
+        (1, "2023-01-23", "transfer_in", "CA0000000002", 1400, 0.0, "USD", "Example Uranium", ""),   # no lot
+    ])
+    lots = pd.DataFrame([{"instrument_key": "JE0000000001", "description": "5'000 OLDCO", "lot_date": "2017-04-05",
+                          "quantity": None, "gbp_cost": 45750.0, "basis": "rebased"}])
+    rep = build(tx, pd.DataFrame(), lots, pd.DataFrame(), RATES)
+    d = rep.disposals[0]
+    assert d.cost == pytest.approx(45750 * 5000 / 15250) and d.parts[0].rule == "S104 pool"
+    assert rep.transfers_needing_cost == ["Example Uranium"]

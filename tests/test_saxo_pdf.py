@@ -42,7 +42,8 @@ def test_cash_from_overview(st):
 
 def test_transactions(st):
     by_type = sorted(t.tx_type for t in st.transactions)
-    assert by_type == ["buy", "deposit", "deposit", "dividend", "sell", "withdrawal"]
+    # holdings with no purchase in the statement (ACM, LSE1) become transfers in
+    assert by_type == ["buy", "deposit", "deposit", "dividend", "sell", "transfer_in", "transfer_in", "withdrawal"]
     buy = next(t for t in st.transactions if t.tx_type == "buy")
     assert buy.external_id == "5550001111" and buy.quantity == 100 and buy.amount == -15010 and buy.fees == -10
     sell = next(t for t in st.transactions if t.tx_type == "sell")
@@ -55,6 +56,7 @@ def test_checks_all_pass(st):
         "Holdings value (EUR)": "ok", "Holdings value (GBP)": "ok", "Holdings value (USD)": "ok",
         "Holdings page totals": "ok",
         "Cash = start + bookings (EUR)": "ok", "Cash = start + bookings (USD)": "ok",
+        "Trades reconcile with holdings (securities)": "ok",
     }
     assert st.all_checks_ok
 
@@ -122,3 +124,20 @@ def test_names_cleaned_and_bounded(st):
 ])
 def test_clean_description(raw, clean):
     assert saxo_pdf.clean_description(raw) == clean
+
+
+def test_purchase_linked_to_security_by_name(st):
+    buy = next(t for t in st.transactions if t.tx_type == "buy")
+    assert buy.instrument_key == "DE0005933931"            # trade cell 'iShares' -> iShares Core DAX holding
+
+
+def test_zero_cost_purchase_is_a_transfer_in():
+    pages = fx.pages()
+    # turn the ETF purchase into a zero-amount booking (how Saxo records a transfer-in)
+    pages[4] = [w for w in pages[4] if abs(w.top - 130) > 1] + fx.tx_row(
+        130, "01-Oct-2026", "5550001111", "ETF", "iShares", "EUR", "", "OPEN", "100", "150.000", "1.0000", "-",
+        "0.00", "0", "0")
+    pages[4] = [w for w in pages[4] if not (abs(w.top - 150) < 1)]       # drop the withdrawal row
+    st = saxo_pdf.parse_pages(pages)
+    xf = [t for t in st.transactions if t.tx_type == "transfer_in" and t.instrument_key == "DE0005933931"]
+    assert len(xf) == 1 and xf[0].quantity == 100 and xf[0].external_id == "5550001111"

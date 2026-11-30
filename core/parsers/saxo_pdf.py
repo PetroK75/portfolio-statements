@@ -17,6 +17,7 @@ cells are empty or shifted depending on the row type.
 from __future__ import annotations
 
 import io
+import math
 import re
 from collections import defaultdict
 from dataclasses import dataclass
@@ -37,6 +38,11 @@ HOLDING_RE = re.compile(
     rf"(?P<qty>{NUM_RE})\s+(?P<conv>{NUM_RE})\s+(?P<op>{NUM_RE})\s+(?P<cp>{NUM_RE})\s+"
     rf"(?P<pct>{NUM_RE})%\s+(?P<pl>{NUM_RE})\s+(?P<mv>{NUM_RE})"
     rf"(?:\s+(?P<exp>{DATE_RE})\s+(?P<strike>{NUM_RE}))?\s*$")   # options: expiry + strike
+CLOSED_RE = re.compile(
+    rf"(?P<pre>.*?)(?P<cid>\d{{8,}})\s+(?P<ctype>[A-Za-z]+)\s+(?P<od>{DATE_RE})\s+(?P<cd>{DATE_RE})\s+"
+    rf"(?P<qty>{NUM_RE})\s+(?P<op>{NUM_RE})\s+(?P<cp>{NUM_RE})\s+(?P<ob>{NUM_RE})\s+(?P<cb>{NUM_RE})\s+"
+    rf"(?P<pl>{NUM_RE})\s*$")
+OPTION_HINT = re.compile(r"[A-Z]{2,}\w*\d{6,8}[CP]\b|\bOption\b|S&P\s?500")
 TOTAL_RE = re.compile(rf"^Total(?:\s+-)+\s+(?P<pl>{NUM_RE})\s+(?P<mv>{NUM_RE})\s*$")
 
 # Transactions table: header word -> column. Words are assigned to the column
@@ -143,6 +149,8 @@ def parse_pages(pages: List[List[Word]], file_name: str = "") -> ParsedStatement
     txs: List[Tuple[str, Transaction, Optional[str]]] = []   # (sub-account, tx, trade id)
     booked_sum: Dict[str, float] = defaultdict(float)
     tx_pages_without_header = 0
+    closed: List[dict] = []                 # closed-position rows (lots sold)
+    trade_meta: List[dict] = []             # per trade row: what we need to link it to a security
 
     for page in pages:
         lines = _lines(page)
@@ -225,6 +233,21 @@ def parse_pages(pages: List[List[Word]], file_name: str = "") -> ParsedStatement
                 lot["desc_raw"] = raw
                 lot["desc"] = clean_description(raw)
 
+        elif title.startswith("Closed positions"):
+            for i, t in enumerate(all_text):
+                m = CLOSED_RE.match(t)
+                if not m:
+                    continue
+                around = [x for x in (all_text[i - 1] if i else "", all_text[i + 1] if i + 1 < len(all_text) else "")
+                          if x and not _is_furniture(x) and not CLOSED_RE.match(x) and not x.startswith("Total")]
+                raw_name = " ".join([around[0]] if around and i and all_text[i - 1] == around[0] else []) \
+                    + " " + m.group("pre") + " " + " ".join(a for a in around if a != (all_text[i - 1] if i else None))
+                closed.append({"sub": sub, "cid": m.group("cid"), "type": m.group("ctype"),
+                               "od": _date(m.group("od")), "cd": _date(m.group("cd")),
+                               "qty": abs(_num(m.group("qty")) or 0.0), "op_raw": _num(m.group("op")),
+                               "name": clean_description(raw_name.strip()),
+                               "is_option": bool(OPTION_HINT.search(raw_name)) or m.group("ctype") == "Expiry"})
+
         elif title.startswith("Transactions"):
             cols = _tx_columns(lines)
             if not cols:
@@ -256,6 +279,8 @@ def parse_pages(pages: List[List[Word]], file_name: str = "") -> ParsedStatement
                 label = " ".join([cells.get("Type", "")] + near)
                 if trade_id and oc in ("OPEN", "CLOSE"):
                     kind = "buy" if (qty or 0) > 0 else "sell"
+                    if kind == "buy" and abs(amount) < 0.005:
+                        kind = "transfer_in"      # Saxo books a transfer-in as a purchase with no money moving
                 else:
                     kind = next((k for key, k in LABEL_MAP if key in label.lower()), None)
                     if kind is None:
@@ -269,6 +294,11 @@ def parse_pages(pages: List[List[Word]], file_name: str = "") -> ParsedStatement
                     mult_t, scale_t = _unit_factors(qty, price, conv_t, gross)
                     price = price / scale_t
                 desc = " ".join(x for x in (product, cells.get("Instrument", ""), label.strip()) if x).strip()
+                if trade_id:
+                    trade_meta.append({"i": len(txs), "sub": sub, "tid": trade_id, "oc": oc, "date": td,
+                                       "qty": qty or 0.0, "price_raw": _num(cells.get("Price")),
+                                       "first": (cells.get("Instrument") or "").split(" ")[0],
+                                       "is_option": not product or "Option" in label or bool(OPTION_HINT.search(label))})
                 txs.append((sub, Transaction(
                     trade_date=td, settle_date=_date(cells.get("ValueDate", "") or ""), tx_type=kind,
                     currency=sub_ccy, amount=amount, fees=costs,
@@ -280,6 +310,13 @@ def parse_pages(pages: List[List[Word]], file_name: str = "") -> ParsedStatement
 
     # ---- combine lots into positions per instrument
     positions = _positions(lots, warnings)
+
+    # ---- link every trade to its security; lots with no purchase trade are transfers in
+    link = _link_trades(lots, closed, trade_meta, txs)
+    held_qty = defaultdict(float)
+    for p in positions:
+        if p.asset_class != "Option":
+            held_qty[p.instrument_key] += p.quantity or 0.0
 
     # ---- cash from the overview (end of period)
     cash_by_ccy: Dict[str, float] = defaultdict(float)
@@ -311,10 +348,25 @@ def parse_pages(pages: List[List[Word]], file_name: str = "") -> ParsedStatement
     if tx_pages_without_header:
         warnings.append(f"{tx_pages_without_header} transaction page(s) had no column header and were skipped.")
 
-    # dedupe key: trade id where there is one (stable across reports of any period)
-    transactions = []
+    # reconciliation: per security, purchases + transfers in - sales = held now (0 if sold out)
+    net = defaultdict(float)
     for sub, t, tid in txs:
-        transactions.append(t)
+        if t.instrument_key and t.tx_type in ("buy", "sell", "transfer_in"):
+            net[t.instrument_key] += t.quantity or 0.0
+    for x in link["transfers"]:
+        net[x.instrument_key] += x.quantity or 0.0
+    secs = set(net) | set(held_qty)
+    bad = sorted(k for k in secs if abs(net.get(k, 0.0) - held_qty.get(k, 0.0)) > 1e-6)
+    if secs:
+        checks.append(Check("Trades reconcile with holdings (securities)", float(len(secs)), float(len(secs) - len(bad)),
+                            tolerance=0.0, blocking=False,
+                            note="Per security: purchases + transfers in - sales = quantity held (0 if sold). "
+                                 "Needed for the tax tab; doesn't affect holdings or cash."))
+    if link["unlinked"]:
+        warnings.append(f"{link['unlinked']} share trade(s) couldn't be linked to a security.")
+
+    # dedupe key: trade id where there is one (stable across reports of any period)
+    transactions = [t for sub, t, tid in txs] + link["transfers"]
 
     ccy = client_ccy or "EUR"
     if client_total_value is not None:
@@ -458,6 +510,7 @@ def _positions(lots: List[dict], warnings: List[str]) -> List[Position]:
             sym = m.group("sym") or m.group("pid")
             key = instrument_key(BANK, l.get("isin"), sym)
             asset = "Option" if mult >= 10 else ""
+        l["key"], l["is_option"], l["op_raw"] = key, asset == "Option", _num(m.group("op"))
         a = agg.setdefault(key, {"symbol": sym, "isin": l.get("isin"), "desc": desc or sym,
                                  "ccy": m.group("ccy"), "qty": 0.0, "cost": 0.0, "mv": 0.0, "cp": cp,
                                  "mult": mult, "asset": asset})
@@ -473,3 +526,148 @@ def _positions(lots: List[dict], warnings: List[str]) -> List[Position]:
             cost_basis=a["cost"], close_price=a["cp"], market_value=a["mv"],
         ))
     return out
+
+
+# --------------------------------------------------------------------------- #
+# Linking trades to securities
+# --------------------------------------------------------------------------- #
+def _norm(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def _lcp(a: str, b: str) -> int:
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n
+
+
+def _link_trades(lots: List[dict], closed: List[dict], trade_meta: List[dict], txs: list) -> dict:
+    """Give each share trade an instrument_key.
+
+    (Matching falls back to the trade text appearing inside exactly one name.)
+    Securities: open holdings (keyed by ISIN) and sold-out ones from Closed
+    positions (keyed by name; rows sharing a close id or name are one security).
+    Sales: Saxo's close id equals the sale's trade id -> its closed-position row.
+    Purchases: the trade's Instrument cell holds the name run together; it's matched
+    to the security whose name shares the longest beginning (>= 6 characters).
+    Whatever is held or sold but never bought in the statement is a transfer in."""
+    secs: Dict[str, dict] = {}                     # key -> {names, first open date, ccy}
+    for l in lots:
+        if l.get("is_option"):
+            continue
+        sec = secs.setdefault(l["key"], {"names": set(), "od": None, "ccy": l["m"].group("ccy"), "label": l.get("desc") or l["key"]})
+        sec["names"].add(_norm(l.get("desc_raw") or "") or _norm(l.get("desc") or ""))
+        sec["names"].add(_norm(l.get("desc") or ""))
+        od = _date(l["m"].group("od"))
+        sec["od"] = min(filter(None, [sec["od"], od]), default=None)
+
+    # sold-out securities from closed rows (group rows by name; a close id ties rows together)
+    def closed_key(c):
+        return "Saxo:NAME:" + (_norm(c["name"])[:60] or c["cid"])
+    cid_key: Dict[str, str] = {}
+    for c in closed:
+        if c["is_option"]:
+            continue
+        nm = _norm(c["name"])
+        # a closed lot of something still held: attach to that holding when the names agree
+        held = max(((k, max((_lcp(nm, n) for n in v["names"]), default=0)) for k, v in secs.items()
+                    if not k.startswith("Saxo:NAME:")), key=lambda kv: kv[1], default=(None, 0))
+        key = held[0] if held[1] >= 8 else None
+        if key is None and len(nm) >= 10:
+            # names may start differently (e.g. a brand word missing): one contains the other
+            within = sorted({k for k, v in secs.items() if not k.startswith("Saxo:NAME:")
+                             and any(len(n) >= 10 and (nm in n or n in nm) for n in v["names"])})
+            key = within[0] if len(within) == 1 else None
+        key = key or closed_key(c)
+        cid_key.setdefault(c["cid"], key)
+        sec = secs.setdefault(key, {"names": set(), "od": None, "ccy": None, "label": c["name"]})
+        sec["names"].add(nm)
+        sec["od"] = min(filter(None, [sec["od"], c["od"]]), default=None)
+
+    unlinked, ambiguous = 0, 0
+    pending = []                                    # (meta, txn, candidate keys) for overlapping names
+    for tm in trade_meta:
+        if tm["is_option"]:
+            continue
+        sub, t, tid = txs[tm["i"]]
+        key = None
+        if tm["oc"] == "CLOSE":
+            key = cid_key.get(tm["tid"])
+        if key is None:
+            f = _norm(tm["first"])
+            scored = sorted(((max((_lcp(f, n) for n in v["names"]), default=0), k) for k, v in secs.items()), reverse=True)
+            if scored and scored[0][0] >= min(6, len(f)) and f:
+                if len(scored) > 1 and scored[1][0] == scored[0][0]:
+                    ambiguous += 1
+                else:
+                    key = scored[0][1]
+            if key is None and len(f) >= 8:
+                # the trade's text can sit inside the name (e.g. the name starts with a brand word)
+                inside = sorted({k for k, v in secs.items() if any(f in n for n in v["names"])})
+                if len(inside) == 1:
+                    key = inside[0]
+                elif len(inside) > 1:
+                    pending.append((tm, t, inside))      # settle by quantities below
+                    continue
+        if key:
+            t.instrument_key = key
+            t.symbol = str(secs[key]["label"])[:80]
+        else:
+            unlinked += 1
+
+    # overlapping names: choose the assignment under which every candidate security reconciles
+    held_now = defaultdict(float)
+    for l in lots:
+        if not l.get("is_option"):
+            held_now[l["key"]] += _num(l["m"].group("qty")) or 0.0
+    if pending:
+        import itertools
+        base = defaultdict(float)
+        for tm in trade_meta:
+            sub_, t_, _ = txs[tm["i"]]
+            if t_.instrument_key and not tm["is_option"] and t_.tx_type in ("buy", "sell", "transfer_in"):
+                base[t_.instrument_key] += t_.quantity or 0.0
+        cands = sorted({k for _, _, ks in pending for k in ks})
+        best, best_err, n_best = None, None, 0
+        options_ = [ks for _, _, ks in pending]
+        if math.prod(len(k) for k in options_) <= 4096:
+            for combo in itertools.product(*options_):
+                net_ = dict(base)
+                for (tm, t_, _), k in zip(pending, combo):
+                    net_[k] = net_.get(k, 0.0) + (t_.quantity or 0.0)
+                err = sum(abs(held_now.get(k, 0.0) - net_.get(k, 0.0)) for k in cands)
+                if best_err is None or err < best_err - 1e-9:
+                    best, best_err, n_best = combo, err, 1
+                elif abs(err - best_err) <= 1e-9:
+                    n_best += 1
+        if best is not None and best_err <= 1e-6 and n_best == 1:
+            for (tm, t_, _), k in zip(pending, best):
+                t_.instrument_key = k
+                t_.symbol = str(secs[k]["label"])[:80]
+        else:
+            ambiguous += len(pending)
+            unlinked += len(pending)
+
+    # transfers in: held now + sold - bought, per security
+    net = defaultdict(float)
+    for tm in trade_meta:
+        sub, t, tid = txs[tm["i"]]
+        if t.instrument_key and t.tx_type in ("buy", "sell", "transfer_in") and not tm["is_option"]:
+            net[t.instrument_key] += t.quantity or 0.0
+    held_q = defaultdict(float)
+    for l in lots:
+        if not l.get("is_option"):
+            held_q[l["key"]] += _num(l["m"].group("qty")) or 0.0
+    transfers = []
+    for key, sec in secs.items():
+        residual = held_q.get(key, 0.0) - net.get(key, 0.0)
+        if residual > 1e-6:
+            transfers.append(Transaction(
+                trade_date=sec["od"] or date.today(), tx_type="transfer_in", currency=sec["ccy"] or "EUR",
+                amount=0.0, quantity=residual, instrument_key=key, symbol=str(sec["label"])[:80],
+                description="transfer in (held or sold, but no purchase in the statement)",
+                external_id=f"xfer:{key}"))
+    return {"transfers": transfers, "unlinked": unlinked, "ambiguous": ambiguous}
