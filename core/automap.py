@@ -18,6 +18,10 @@ from typing import Callable, List, Optional
 
 import pandas as pd
 
+CRYPTO = {"BTC", "ETH", "SOL", "DOT", "ADA", "XRP", "LTC", "BCH", "LINK", "AVAX", "MATIC", "POL", "DOGE", "XLM",
+          "ATOM", "UNI", "ALGO", "XTZ", "EOS", "TRX", "SHIB", "NEAR", "ETC", "AAVE", "USDT", "USDC"}
+NO_PRICE = "-"        # ticker meaning "no market price: value at 0" (e.g. temporary rights)
+RIGHTS = re.compile(r"\b(RIGHTS?|RTS?|DRIP|BEZUGSRECHT|DROITS?)\b", re.I)
 SAXO_OPT = re.compile(r"^Saxo:OPT:(?P<und>[A-Z]+):(?P<exp>\d{4}-\d{2}-\d{2}):(?P<strike>[\d.]+):(?P<pc>[CP])$")
 IBKR_OPT = re.compile(r"^IBKR:(?P<und>[A-Z]+)W?\s+(?P<exp>\d{2}[A-Z]{3}\d{2})\s+(?P<strike>[\d.]+)\s+(?P<pc>[CP])$")
 
@@ -56,6 +60,16 @@ def find_ticker(row: dict, lk: Lookups) -> tuple:
     if opt:
         t = lk.resolve_option(*opt)
         return (t, "option chain") if t else (None, "option not found in Yahoo chain")
+    base = sym.split(":")[0].upper().strip()
+    if base in CRYPTO:
+        # Yahoo lists crypto as BTC-USD etc.; the plain symbol can be a different security (e.g. a fund)
+        for c in [ccy or "USD", "USD"]:
+            t = f"{base}-{(c or 'USD').upper()}"
+            if lk.check(t, c):
+                return t, "crypto pair"
+        return None, f"crypto pair {base}-{ccy} not found on Yahoo"
+    if RIGHTS.search(f"{sym} {row.get('description') or ''}"):
+        return NO_PRICE, "temporary rights: no market price, valued at 0"
     s = lk.suggest(sym) if ":" in sym else None
     if s and lk.check(s, ccy):
         return s, "exchange suggestion"
@@ -87,12 +101,14 @@ def plan(positions: pd.DataFrame, ticker_map: pd.DataFrame, lk: Lookups, only_mi
 
 
 def apply(engine, results: List[dict], names: Callable = None) -> int:
+    """(A ticker of '-' means: no market price, value at 0.)"""
     """Save found tickers (with Yahoo names when available). Returns count saved."""
     from core import db
     found = [r for r in results if r["ticker"]]
     nm = {}
     if names and found:
-        stock_tickers = tuple(sorted({r["ticker"] for r in found if not re.match(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$", r["ticker"])}))
+        stock_tickers = tuple(sorted({r["ticker"] for r in found if r["ticker"] != NO_PRICE
+                                      and not re.match(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$", r["ticker"])}))
         nm = names(stock_tickers) if stock_tickers else {}
     for r in found:
         db.upsert_ticker(engine, r["instrument_key"], r["ticker"], nm.get(r["ticker"]), source="auto")

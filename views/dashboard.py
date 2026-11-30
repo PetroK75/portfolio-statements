@@ -36,8 +36,8 @@ for k in sorted(held):
         c = tick_of.get(k) if prices.is_option_symbol(tick_of.get(k)) else None
         opt_specs.append((k, und, exp.isoformat(), strike, pc, c))
 marks = prices.option_marks(tuple(opt_specs)) if opt_specs else {}
-mapped = tuple(sorted({t for k, t in tick_of.items() if k in held and not prices.is_option_symbol(t)
-                       and not automap.option_parts(k)}))
+mapped = tuple(sorted({t for k, t in tick_of.items() if k in held and t != automap.NO_PRICE
+                       and not prices.is_option_symbol(t) and not automap.option_parts(k)}))
 qccy = prices.quote_currencies(mapped) if mapped else {}
 ccys = set(pos.get("currency", [])) | set(cash.get("currency", [])) | set(manual.get("currency", []))
 ccys |= set(ovr["currency"].dropna()) if not ovr.empty and "currency" in ovr else set()
@@ -78,8 +78,10 @@ if not vp.empty:
                  f"{', '.join(stale['symbol'].astype(str))}. Use **Auto-map tickers** on the Mapping page.")
     else:
         n_model = int((vp.price_source == "model").sum())
+        n_zero = int((vp.price_source == "none (value 0)").sum())
         st.success("All holdings marked to market"
-                   + (f" ({n_model} option(s) by Black-Scholes where Yahoo had no bid/ask)." if n_model else "."))
+                   + (f" ({n_model} option(s) by Black-Scholes where Yahoo had no bid/ask)" if n_model else "")
+                   + (f"; {n_zero} with no market price valued at 0 (ticker '-')" if n_zero else "") + ".")
     stale_live = vp[vp["stale"]]
     if len(stale_live):
         st.warning(f"{len(stale_live)} live price(s) are more than a few business days old — check the ticker "

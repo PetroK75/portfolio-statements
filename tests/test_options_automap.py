@@ -158,3 +158,27 @@ def test_bs_vol_calibrated_from_quoted_neighbours():
     m = mark("SPX", EXP, 5800, "P", "target", "^SPX", market(rows), NOW)
     assert m["basis"] == "black-scholes" and "quoted strikes" in m["inputs"]["vol_source"]
     assert m["inputs"]["vol"] == pytest.approx(0.24, abs=0.002)        # not Yahoo's 90%
+
+
+def test_crypto_maps_to_yahoo_pair_not_plain_symbol():
+    lk = lookups(valid={("BTC-USD", "USD"), ("ETH-USD", "USD"), ("BTC", "USD")})   # plain BTC is a fund on Yahoo
+    f = lambda **r: automap.find_ticker(r, lk)
+    assert f(instrument_key="SQ:BTC", symbol="BTC", isin=None, currency="USD") == ("BTC-USD", "crypto pair")
+    assert f(instrument_key="SQ:ETH", symbol="ETH", isin=None, currency="USD")[0] == "ETH-USD"
+
+
+def test_rights_get_no_price_ticker():
+    t, why = automap.find_ticker({"instrument_key": "NL0000000009", "symbol": "MTX",
+                                  "description": "EXAMPLE DRIP RTS 26 TECHNICAL FOR SETTL", "isin": "NL0000000009",
+                                  "currency": "EUR"}, lookups())
+    assert t == automap.NO_PRICE and "valued at 0" in why
+
+
+def test_no_price_ticker_values_at_zero_and_is_not_flagged():
+    pos = pd.DataFrame([dict(bank="SQ", account_ref="A", account_id=1, instrument_key="NL0000000009", symbol="MTX",
+                             description="rights", asset_class="", currency="EUR", quantity=2000, multiplier=1,
+                             cost_basis=None, close_price=0.5, market_value=1000, as_of="2026-11-25")])
+    tmap = pd.DataFrame(dict(instrument_key=["NL0000000009"], yahoo_ticker=["-"], price_divisor=[1.0]))
+    closes = pd.DataFrame(index=pd.to_datetime(["2026-11-25"]))
+    v = value_positions(pos, tmap, pd.DataFrame(), "EUR", closes, {}).iloc[0]
+    assert v.value == 0 and v.price_source == "none (value 0)" and not v.stale

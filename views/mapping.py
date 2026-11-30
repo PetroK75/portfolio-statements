@@ -32,7 +32,8 @@ if st.button("Auto-map tickers", type="primary"):
     st.success(f"Mapped {n} of {len(results)} holding(s).")
 if st.session_state.get("automap_results"):
     st.dataframe(pd.DataFrame(st.session_state["automap_results"]), hide_index=True, width="stretch")
-st.caption("e.g. EXIC.DE, SLXX.L. London lines quoted in pence are converted automatically. "
+st.caption("e.g. EXIC.DE, SLXX.L, BTC-USD. London lines quoted in pence are converted automatically. "
+           "Enter '-' for a holding with no market price (e.g. temporary rights): it is valued at 0. "
            "Unmapped positions are valued at their statement price.")
 if pos.empty:
     instruments = pd.DataFrame(columns=["instrument_key", "description", "banks"])

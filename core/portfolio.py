@@ -103,6 +103,13 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
                     + (f" · r {i['rate']:.2%}" if i.get("rate") is not None else "")
                     + (f" · T {i['T_years']:.2f}y" if i.get("T_years") is not None else ""))
 
+        if t == "-":
+            # chosen "no market price": valued at 0 (e.g. temporary rights)
+            src, units, p_last = "none (value 0)", 0.0, 0.0
+            p_prev = p_m = 0.0
+            price_date = pd.Timestamp(r.as_of)
+            note = "no market price — valued at 0 (ticker '-')"
+            shown_price = 0.0
         if src == "statement" and t and t in closes.columns and closes[t].notna().any():
             qc = quote_ccy.get(t) or r.currency
             d = float(div.get(r.instrument_key) or 1.0)
@@ -158,7 +165,7 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
             unrealised=v_now - cost if pd.notna(cost) else np.nan,
             cost_overridden=(r.account_id, r.instrument_key) in cost_ovr or (None, r.instrument_key) in cost_ovr,
             as_of=r.as_of,
-            price_as_of=(price_date if src in ("live", "model") else pd.Timestamp(r.as_of)).date(),
+            price_as_of=(price_date if src in ("live", "model", "none (value 0)") else pd.Timestamp(r.as_of)).date(),
             stale=bool(src == "live" and np.busday_count(price_date.date(), today_ts.date()) > STALE_BUSINESS_DAYS),
             pricing=note or ("Yahoo close" if src == "live" else "statement value"),
         ))
