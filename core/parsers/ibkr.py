@@ -101,6 +101,12 @@ def looks_like(text: str) -> bool:
     )
 
 
+def sniff(raw: bytes, file_name: str = "") -> bool:
+    if raw[:2] == b"PK":
+        return False
+    return looks_like(raw[:4000].decode("utf-8-sig", errors="replace"))
+
+
 def _kv(rows: List[dict]) -> Dict[str, str]:
     return {r.get("Field Name", ""): r.get("Field Value", "") for r in rows if r["_kind"] == "Data"}
 

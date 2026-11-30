@@ -6,6 +6,7 @@ import pandas as pd
 import streamlit as st
 
 from core import db
+from core.parsers.saxo import suggest_yahoo
 from core.state import engine
 
 st.title("Mapping, overrides & notes")
@@ -28,9 +29,18 @@ else:
 grid = instruments.merge(tmap[["instrument_key", "yahoo_ticker"]] if not tmap.empty
                          else pd.DataFrame(columns=["instrument_key", "yahoo_ticker"]),
                          on="instrument_key", how="left")
+grid["suggested"] = [suggest_yahoo(s) if isinstance(s, str) else None for s in grid.get("symbol", [])]
+if grid["suggested"].notna().any():
+    todo = grid[grid["yahoo_ticker"].isna() & grid["suggested"].notna()]
+    if len(todo) and st.button(f"Fill {len(todo)} empty ticker(s) from suggestions"):
+        for r in todo.itertuples():
+            db.upsert_ticker(eng, r.instrument_key, r.suggested, r.description, source="suggested")
+        st.cache_data.clear()
+        st.rerun()
+    st.caption("Suggestions come from the exchange in the bank's symbol (e.g. EXS1:xetr → EXS1.DE). Check them.")
 edited = st.data_editor(
     grid, hide_index=True, width="stretch", key="tick_editor",
-    disabled=["instrument_key", "description", "symbol", "banks"],
+    disabled=["instrument_key", "description", "symbol", "banks", "suggested"],
     column_config={"yahoo_ticker": st.column_config.TextColumn("Yahoo ticker")},
 )
 if st.button("Save tickers"):

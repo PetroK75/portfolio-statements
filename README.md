@@ -21,6 +21,7 @@ USD or GBP. This app is separate from `portfolio-dashboard` and does not touch i
 app.py                     navigation, password gate, currency picker
 core/models.py             bank-agnostic Position / Transaction / Cash / Check
 core/parsers/ibkr.py       IBKR Activity Statement CSV (section-based)
+core/parsers/saxo.py       Saxo Aggregated Amounts Excel (values, bookings, account value)
 core/parsers/__init__.py   parser registry + format detection
 core/db.py                 schema (SQLAlchemy Core) + reads/writes
 core/portfolio.py          valuation: live/statement price, FX, overrides, day/MTD
@@ -37,7 +38,7 @@ tests/                     pytest, synthetic fixtures only
 | `imports` | one per confirmed statement (sha256 blocks re-importing the same file) |
 | `positions` | holdings snapshot per import. The current view is the latest import per account |
 | `cash_balances` | cash per currency per import |
-| `transactions` | trades, dividends, tax, fees, deposits, FX, deduplicated across overlapping statements |
+| `transactions` | trades, dividends, tax, fees, deposits, FX. Duplicates from overlapping statements are skipped on import; a scan on the Import page finds near-duplicates from differently shaped exports |
 | `ticker_map` | instrument key (ISIN, or `BANK:symbol`) → Yahoo ticker |
 | `overrides` | e.g. corrected cost basis for zero-cost option structures |
 | `notes` | note + tags per instrument |
@@ -69,10 +70,21 @@ cp .streamlit/secrets.toml.example .streamlit/secrets.toml   # set a password; s
    allows another private app. If it doesn't, the app is public and the app
    password is the only gate, so use a long random one.
 
+## Saxo notes
+
+The "Aggregated Amounts" export gives each holding's **value**, not its quantity,
+and no ISINs (instruments are keyed by Saxo's UIC). The app stores the value
+as of the export date and, once a Yahoo ticker is mapped, moves it with the
+price change since then. Cost basis is derived from net cash invested
+(buys − sells + fees) and should be checked or overridden. The blocking check
+compares holdings + cash + accruals with Saxo's own account value on the last
+day. "Cash rebuilt from bookings" is informational: Saxo books month-end
+interest and fees a day after its cash snapshot includes them.
+
 ## Adding a bank
 
-Write `core/parsers/<bank>.py` exposing `BANK`, `NAME`, `looks_like(text)` and
-`parse(raw, file_name) -> ParsedStatement`. Include `Check`s against the
+Write `core/parsers/<bank>.py` exposing `BANK`, `NAME`,
+`sniff(raw, file_name)` and `parse(raw, file_name) -> ParsedStatement`. Include `Check`s against the
 statement's own totals. Register it in `core/parsers/__init__.py` and add a test
 with a synthetic fixture.
 
@@ -81,7 +93,8 @@ with a synthetic fixture.
 - [x] Repo skeleton, schema, IBKR Activity CSV parser, upload → check → confirm
 - [x] Dashboard (net worth, day/MTD, unrealised P&L, movers), mapping, overrides, notes, manual items
 - [ ] Validate IBKR parser against a real statement (column names/total rows may differ)
-- [ ] Saxo parser (CSV/Excel), HL parser (PDF), SQ parser
+- [x] Saxo parser (Aggregated Amounts Excel), duplicate preview + scan
+- [ ] HL parser (PDF), SQ parser
 - [ ] One-off import of the existing Excel position list → ticker map + cost basis
 - [ ] Rebuild holdings from transactions and reconcile with statement positions
 - [ ] Optional: keep originals in a private Supabase storage bucket

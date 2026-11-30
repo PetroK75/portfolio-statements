@@ -13,12 +13,12 @@ def fx_ticker(ccy: str, rep: str) -> str:
 
 
 @st.cache_data(ttl=900, show_spinner="Fetching prices…")
-def closes(tickers: Tuple[str, ...]) -> pd.DataFrame:
-    """Daily closes for ~3 months, columns = tickers, index = date."""
+def closes(tickers: Tuple[str, ...], start: str) -> pd.DataFrame:
+    """Daily closes from `start` (YYYY-MM-DD) to today; columns = tickers."""
     if not tickers:
         return pd.DataFrame()
     import yfinance as yf
-    df = yf.download(list(tickers), period="3mo", interval="1d", auto_adjust=False,
+    df = yf.download(list(tickers), start=start, interval="1d", auto_adjust=False,
                      progress=False, group_by="column", threads=True)
     if df.empty:
         return pd.DataFrame()

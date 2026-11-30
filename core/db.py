@@ -20,6 +20,7 @@ manual_items    "Other" cash and illiquid holdings with manual valuations
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timezone
 from typing import Optional
@@ -77,7 +78,7 @@ positions = Table(
     Column("description", String(255)),
     Column("asset_class", String(40)),
     Column("currency", String(3), nullable=False),
-    Column("quantity", Float, nullable=False),
+    Column("quantity", Float),               # NULL when the statement gives only a value (Saxo)
     Column("multiplier", Float, default=1.0),
     Column("cost_basis", Float),
     Column("close_price", Float),
@@ -197,6 +198,8 @@ def init_schema(engine: Engine) -> None:
         with engine.begin() as conn:
             for name in ALL_TABLES:
                 conn.execute(text(f'alter table public."{name}" enable row level security'))
+            # migrations (idempotent)
+            conn.execute(text('alter table public.positions alter column quantity drop not null'))
 
 
 # --------------------------------------------------------------------------- #
@@ -216,6 +219,71 @@ def get_or_create_account(conn, bank: str, account_ref: str, base_currency: Opti
         insert(accounts).values(bank=bank, account_ref=account_ref, base_currency=base_currency)
         .returning(accounts.c.id)
     ).scalar_one()
+
+
+def statement_fingerprints(st: ParsedStatement):
+    """(transaction, fingerprint) pairs. Identical rows within one statement are
+    real repeats (e.g. two equal fills on one day), so the 2nd, 3rd... copy gets
+    an occurrence suffix. Re-importing the same rows later yields the same
+    fingerprints, which is what marks them as duplicates."""
+    seen = {}
+    out = []
+    for t in st.transactions:
+        base = t.fingerprint(st.account_ref)
+        n = seen.get(base, 0)
+        seen[base] = n + 1
+        fp = base if n == 0 else hashlib.sha256(f"{base}#{n}".encode()).hexdigest()[:32]
+        out.append((t, fp))
+    return out
+
+
+def _existing_fingerprints(conn, account_id: Optional[int]) -> set:
+    if account_id is None:
+        return set()
+    return {r.fingerprint for r in conn.execute(
+        select(transactions.c.fingerprint).where(transactions.c.account_id == account_id))}
+
+
+def preview_transactions(engine: Engine, st: ParsedStatement) -> dict:
+    """How many of this statement's transactions are new vs already imported."""
+    with engine.connect() as conn:
+        row = conn.execute(select(accounts.c.id).where(
+            and_(accounts.c.bank == st.bank, accounts.c.account_ref == st.account_ref))).first()
+        existing = _existing_fingerprints(conn, row.id if row else None)
+    fps = statement_fingerprints(st)
+    dup = sum(1 for _, fp in fps if fp in existing)
+    return {"total": len(fps), "duplicates": dup, "new": len(fps) - dup}
+
+
+def find_duplicate_transactions(engine: Engine) -> pd.DataFrame:
+    """Transactions that look the same (account, date, type, currency, amount,
+    instrument) but came from DIFFERENT imports, e.g. the same trade in two
+    differently shaped exports. Repeats within one import are real and ignored.
+    Returns all rows of each such group; `keep` marks the copy that stays."""
+    df = all_transactions(engine)
+    if df.empty:
+        return df
+    df["amount_r"] = df["amount"].round(2)
+    key = ["account_id", "trade_date", "tx_type", "currency", "amount_r", "instrument_key"]
+    df["instrument_key"] = df["instrument_key"].fillna("")
+    g = df.groupby(key, dropna=False)
+    df["n_imports"] = g["import_id"].transform("nunique")
+    dup = df[df["n_imports"] > 1].copy()
+    if dup.empty:
+        return dup
+    # within a group keep as many rows as the largest single import has; the rest are extra
+    dup["rank_in_import"] = dup.groupby(key + ["import_id"], dropna=False).cumcount()
+    dup = dup.sort_values(["import_id", "id"])
+    dup["keep"] = ~dup.duplicated(key + ["rank_in_import"], keep="first")
+    return dup.sort_values(key + ["id"]).drop(columns=["amount_r", "n_imports", "rank_in_import"])
+
+
+def remove_transactions(engine: Engine, ids) -> int:
+    ids = [int(i) for i in ids]
+    if not ids:
+        return 0
+    with engine.begin() as conn:
+        return conn.execute(delete(transactions).where(transactions.c.id.in_(ids))).rowcount
 
 
 def save_statement(engine: Engine, st: ParsedStatement, file_name: str, file_sha256: str,
@@ -263,14 +331,9 @@ def save_statement(engine: Engine, st: ParsedStatement, file_name: str, file_sha
                 for c in st.cash
             ])
 
-        existing = {
-            r.fingerprint for r in conn.execute(
-                select(transactions.c.fingerprint).where(transactions.c.account_id == account_id)
-            )
-        }
+        existing = _existing_fingerprints(conn, account_id)
         new_tx = []
-        for t in st.transactions:
-            fp = t.fingerprint(st.account_ref)
+        for t, fp in statement_fingerprints(st):
             if fp in existing:
                 continue
             existing.add(fp)

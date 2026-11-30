@@ -59,23 +59,40 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
     rows = []
     for r in pos.itertuples():
         t = tick.get(r.instrument_key) or None
-        mult = r.multiplier or 1.0
-        src = "statement"
-        ccy = r.currency
+        mult = r.multiplier if pd.notna(r.multiplier) and r.multiplier else 1.0
+        has_qty = pd.notna(r.quantity) and r.quantity != 0
+        mv = r.market_value if pd.notna(r.market_value) else np.nan
+        src, ccy, units, shown_price = "statement", r.currency, None, None
+
         if t and t in closes.columns and closes[t].notna().any():
             qc = quote_ccy.get(t) or r.currency
             d = float(div.get(r.instrument_key) or 1.0)
             if qc == "GBp":           # London pence quotes → GBP
                 qc, d = "GBP", 100.0
-            p_last, p_prev, p_m = (x / d for x in _series_points(closes[t]))
-            ccy, src = qc.upper(), "live"
-        else:
-            p = r.close_price if pd.notna(r.close_price) else (
-                (r.market_value / (r.quantity * mult)) if r.quantity else 0.0)
+            series = closes[t] / d
+            p_last, p_prev, p_m = _series_points(series)
+            if has_qty:
+                units, ccy, src = r.quantity * mult, qc.upper(), "live"
+            else:
+                # Value-only holding (e.g. Saxo): move the statement value with
+                # the price change since the statement date.
+                s0 = series.dropna()
+                s0 = s0[s0.index <= pd.Timestamp(r.as_of)]
+                c0 = s0.iloc[-1] if not s0.empty else np.nan
+                if pd.notna(c0) and c0 and pd.notna(mv) and qc.upper() == r.currency:
+                    units, ccy, src = mv / c0, qc.upper(), "live"
+            shown_price = p_last if src == "live" else None
+
+        if src == "statement":
+            if has_qty:
+                units = r.quantity * mult
+                p = r.close_price if pd.notna(r.close_price) else (mv / units if units else 0.0)
+                shown_price = p
+            else:
+                units, p = 1.0, (mv if pd.notna(mv) else 0.0)   # value carried as-is
             p_last = p_prev = p_m = p
 
         f_last, f_prev, f_m = fx_points(ccy, rep, closes)
-        units = r.quantity * mult
         v_now = units * p_last * f_last
         v_prev = units * p_prev * f_prev
         v_m = units * p_m * f_m
@@ -89,8 +106,8 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
             bank=r.bank, account=r.account_ref, instrument_key=r.instrument_key,
             symbol=r.symbol, description=r.description, asset_class=r.asset_class,
             ticker=t, price_source=src, currency=ccy, quantity=r.quantity,
-            price=p_last, value=v_now, day_change=v_now - v_prev,
-            day_pct=(p_last / p_prev - 1) if p_prev else np.nan,
+            price=shown_price, value=v_now, day_change=v_now - v_prev,
+            day_pct=(p_last / p_prev - 1) if src == "live" and p_prev else np.nan,
             mtd_change=v_now - v_m, cost=cost,
             unrealised=v_now - cost if pd.notna(cost) else np.nan,
             cost_overridden=(r.account_id, r.instrument_key) in cost_ovr or (None, r.instrument_key) in cost_ovr,

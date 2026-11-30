@@ -48,3 +48,29 @@ def test_cash_and_manual():
     v = value_cash(cash, manual, "GBP", closes)
     assert np.isclose(v["value"].sum(), 800 + 200000)
     assert np.isclose(v["day_change"].sum(), 1000 * 0.01)
+
+
+def test_value_only_position_scaled_by_price_change():
+    """Saxo-style holding: value but no quantity. Live value = statement value × price change since as_of."""
+    pos = pd.DataFrame([dict(bank="Saxo", account_ref="1", account_id=3, instrument_key="Saxo:101",
+                             symbol="EXS1:xetr", description="DAX", asset_class="Etf", currency="EUR",
+                             quantity=None, multiplier=1, cost_basis=15010, close_price=None,
+                             market_value=15500, as_of="2026-10-30")])
+    tmap = pd.DataFrame(dict(instrument_key=["Saxo:101"], yahoo_ticker=["EXS1.DE"], price_divisor=[1.0]))
+    closes = pd.DataFrame({"EXS1.DE": [155.0, 165.0, 170.5]}, index=IDX)   # 30 Oct close = 155
+    v = value_positions(pos, tmap, pd.DataFrame(), "EUR", closes, {"EXS1.DE": "EUR"}).iloc[0]
+    assert v.price_source == "live"
+    assert np.isclose(v.value, 15500 * 170.5 / 155)
+    assert np.isclose(v.day_change, 15500 * (170.5 - 165) / 155)
+    assert np.isclose(v.unrealised, v.value - 15010)
+
+
+def test_value_only_unmapped_uses_statement_value():
+    pos = pd.DataFrame([dict(bank="Saxo", account_ref="1", account_id=3, instrument_key="Saxo:303",
+                             symbol="SPXW:xcbf", description="opt", asset_class="StockIndexOption",
+                             currency="USD", quantity=None, multiplier=1, cost_basis=-798,
+                             close_price=None, market_value=-600, as_of="2026-10-30")])
+    closes = pd.DataFrame({"USDEUR=X": [0.9, 0.92, 0.92]}, index=IDX)
+    v = value_positions(pos, pd.DataFrame(), pd.DataFrame(), "EUR", closes, {}).iloc[0]
+    assert v.price_source == "statement" and np.isclose(v.value, -600 * 0.92)
+    assert pd.isna(v.price) and pd.isna(v.day_pct)

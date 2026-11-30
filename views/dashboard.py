@@ -27,7 +27,10 @@ mapped = tuple(sorted({t for k, t in zip(tmap.get("instrument_key", []), tmap.ge
 qccy = prices.quote_currencies(mapped) if mapped else {}
 ccys = set(pos.get("currency", [])) | set(cash.get("currency", [])) | set(manual.get("currency", []))
 ccys |= {("GBP" if c == "GBp" else c) for c in qccy.values() if c}
-closes = prices.closes(mapped + prices.needed_fx(ccys, rep))
+# history back to the oldest statement date (value-only holdings are repriced from it), at least ~3 months
+oldest = pd.to_datetime(pos["as_of"]).min() if not pos.empty else pd.Timestamp.today()
+start = min(oldest - pd.Timedelta(days=7), pd.Timestamp.today() - pd.Timedelta(days=95))
+closes = prices.closes(mapped + prices.needed_fx(ccys, rep), start.strftime("%Y-%m-%d"))
 
 vp = value_positions(pos, tmap, ovr, rep, closes, qccy)
 vc = value_cash(cash, manual, rep, closes)

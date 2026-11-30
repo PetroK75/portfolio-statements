@@ -38,7 +38,7 @@ class Position:
     description: str
     asset_class: str
     currency: str
-    quantity: float
+    quantity: Optional[float]               # None when the statement gives only a value
     isin: Optional[str] = None
     multiplier: float = 1.0
     cost_basis: Optional[float] = None      # total, in instrument currency
@@ -86,6 +86,7 @@ class Check:
     actual: Optional[float]
     tolerance: float = 1.0
     note: str = ""
+    blocking: bool = True    # False = informational; a mismatch doesn't block saving
 
     @property
     def status(self) -> str:
@@ -119,7 +120,7 @@ class ParsedStatement:
 
     @property
     def all_checks_ok(self) -> bool:
-        return all(c.status != "mismatch" for c in self.checks)
+        return all(c.status != "mismatch" for c in self.checks if c.blocking)
 
     def to_dict(self) -> dict:
         return asdict(self)
