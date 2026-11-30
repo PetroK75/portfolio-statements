@@ -43,3 +43,19 @@ def quote_currencies(tickers: Tuple[str, ...]) -> Dict[str, str]:
 
 def needed_fx(currencies: Iterable[str], rep: str) -> Tuple[str, ...]:
     return tuple(sorted({fx_ticker(c, rep) for c in currencies if c and c.upper() != rep}))
+
+
+@st.cache_data(ttl=7 * 86400, show_spinner="Looking up company names…")
+def names(tickers: Tuple[str, ...]) -> Dict[str, str]:
+    """Company/fund name per Yahoo ticker. Only the ticker is sent."""
+    import yfinance as yf
+    out = {}
+    for t in tickers:
+        try:
+            info = yf.Ticker(t).get_info()
+            n = info.get("longName") or info.get("shortName")
+            if n:
+                out[t] = str(n).strip()
+        except Exception:
+            continue
+    return out

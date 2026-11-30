@@ -74,3 +74,23 @@ def test_value_only_unmapped_uses_statement_value():
     v = value_positions(pos, pd.DataFrame(), pd.DataFrame(), "EUR", closes, {}).iloc[0]
     assert v.price_source == "statement" and np.isclose(v.value, -600 * 0.92)
     assert pd.isna(v.price) and pd.isna(v.day_pct)
+
+
+def test_statement_value_used_when_unit_price_is_in_pence():
+    """No live price: value comes from the statement's market value, not qty x a pence price."""
+    pos = pd.DataFrame([dict(bank="Saxo", account_ref="1", account_id=3, instrument_key="GB00BH4HKS39",
+                             symbol="LSE1:xlon", description="Some London Plc", asset_class="", currency="GBP",
+                             quantity=1000, multiplier=1, cost_basis=2500, close_price=300.0,
+                             market_value=3000, as_of="2026-10-30")])
+    closes = pd.DataFrame({"GBPEUR=X": [1.15, 1.2, 1.2]}, index=IDX)
+    v = value_positions(pos, pd.DataFrame(), pd.DataFrame(), "EUR", closes, {}).iloc[0]
+    assert np.isclose(v.value, 3000 * 1.2) and np.isclose(v.price, 3.0)
+
+
+def test_display_name_from_ticker_map():
+    pos = _pos().iloc[[0]]
+    tmap = pd.DataFrame(dict(instrument_key=["DE0005933931"], yahoo_ticker=["EXS1.DE"], price_divisor=[1.0],
+                             display_name=["iShares Core DAX UCITS ETF (DE)"]))
+    closes = pd.DataFrame({"EXS1.DE": [160, 175, 180]}, index=IDX)
+    v = value_positions(pos, tmap, pd.DataFrame(), "EUR", closes, {"EXS1.DE": "EUR"}).iloc[0]
+    assert v.description == "iShares Core DAX UCITS ETF (DE)"

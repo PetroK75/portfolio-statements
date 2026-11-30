@@ -47,6 +47,7 @@ def pages():
           + flow(60, "AccountID Account Ccy CashBalance Accruals Accountvalue CashBalance Accruals Accountvalue")
           + flow(80, "12345/100001 EUR 0.00 0.00 0.00 0.00 5,000.00 2.00 15,500.00 20,502.00 0.00")
           + flow(90, "12345/100002 USD 0.00 0.00 0.00 0.00 18,010.00 0.00 -6,000.00 12,010.00 -50,000.00")
+          + flow(95, "12345/100003 GBP 0.00 0.00 0.00 0.00 0.00 0.00 3,000.00 3,000.00 0.00")
           + flow(100, "Total - EUR 0.00 0.00 0.00 0.00 21,568.40 2.00 10,180.00 31,750.40 -")
           + flow(130, "AccountID Account Ccy Income Cost RealizedP/L P/L")
           + flow(140, "12345/100001 EUR 100.00 10.00 0.00 500.00 0.00 20,502.00"))
@@ -76,4 +77,11 @@ def pages():
           + tx_row(160, "15-Oct-2026", "-", "Stock", "Apple", "USD", "", "", "-", "0.000", "1.0000", "-", "12.50", "0", "0")
           + flow(170, "Cash dividend", x0=227))
     p7 = flow(20, "Bookings statement - (12345/100002), USD") + flow(40, "Product Type Debit Credit Total")
-    return [p1, p2, p3, p4, p5, p6, p7]
+    # London line: Saxo labels it GBP but quotes prices in pence (250p open, 300p now; value £3,000)
+    p8 = (flow(20, "Holdings - (12345/100003), GBP") + flow(32, "31-Oct-2026")
+          + flow(50, "Instrument Symbol PositionID Opendate Quantity ConversionRate Openingprice Currentprice %Pricechange P/L MarketValue")
+          + flow(62, "Some London Plc")
+          + flow(72, "(ISIN: LSE1:xlon 1112223334 GBP 01-Oct-2026 1,000 1.0000 250.0000 300.0000 20.00% 500.00 3,000.00")
+          + flow(82, "GB00BH4HKS39)")
+          + flow(100, "Total - - - - - - - - - 500.00 3,000.00"))
+    return [p1, p2, p3, p4, p5, p6, p7, p8]

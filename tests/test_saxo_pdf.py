@@ -35,7 +35,7 @@ def test_option_holding(st):
 
 
 def test_cash_from_overview(st):
-    assert {c.currency: c.amount for c in st.cash} == {"EUR": 5000, "USD": 18010}
+    assert {c.currency: c.amount for c in st.cash} == {"EUR": 5000, "GBP": 0, "USD": 18010}
     assert st.totals["account_value_client_ccy"] == pytest.approx(31750.40)
 
 
@@ -51,7 +51,8 @@ def test_transactions(st):
 def test_checks_all_pass(st):
     status = {c.name: c.status for c in st.checks}
     assert status == {
-        "Holdings value (EUR)": "ok", "Holdings value (USD)": "ok", "Holdings page totals": "ok",
+        "Holdings value (EUR)": "ok", "Holdings value (GBP)": "ok", "Holdings value (USD)": "ok",
+        "Holdings page totals": "ok",
         "Cash = start + bookings (EUR)": "ok", "Cash = start + bookings (USD)": "ok",
     }
     assert st.all_checks_ok
@@ -86,3 +87,17 @@ def test_trade_id_dedupe_across_reports(st, tmp_path):
 
 def test_detect_rejects_non_pdf():
     assert not saxo_pdf.sniff(b"Statement,Header,Field Name,Field Value\n")
+
+
+def test_pence_quoted_gbp_holding(st):
+    p = next(x for x in st.positions if x.instrument_key == "GB00BH4HKS39")
+    assert p.currency == "GBP" and p.quantity == 1000 and p.multiplier == 1
+    assert p.close_price == pytest.approx(3.00)            # 300p -> £3.00
+    assert p.cost_basis == pytest.approx(2500)             # 1,000 x 250p, not £250,000
+    assert p.market_value == pytest.approx(3000)
+
+
+def test_unit_factors():
+    assert saxo_pdf._unit_factors(1000, 250, 1.0, 2500) == (1.0, 100.0)     # pence
+    assert saxo_pdf._unit_factors(-2, 40, 1.0, -8000) == (100.0, 1.0)       # option contract
+    assert saxo_pdf._unit_factors(100, 155, 1.0, 15500) == (1.0, 1.0)

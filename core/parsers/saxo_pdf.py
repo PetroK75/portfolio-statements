@@ -254,11 +254,17 @@ def parse_pages(pages: List[List[Word]], file_name: str = "") -> ParsedStatement
                         kind = "other"
                     if kind in ("deposit", "withdrawal"):
                         kind = "deposit" if amount > 0 else "withdrawal"
+                price = _num(cells.get("Price")) if trade_id else None
+                if trade_id and qty and price:
+                    conv_t = _num(cells.get("ConversionRate")) or 1.0
+                    gross = abs(amount - costs) or abs(amount)
+                    mult_t, scale_t = _unit_factors(qty, price, conv_t, gross)
+                    price = price / scale_t
                 desc = " ".join(x for x in (product, cells.get("Instrument", ""), label.strip()) if x).strip()
                 txs.append((sub, Transaction(
                     trade_date=td, settle_date=_date(cells.get("ValueDate", "") or ""), tx_type=kind,
                     currency=sub_ccy, amount=amount, fees=costs,
-                    quantity=qty if trade_id else None, price=_num(cells.get("Price")) if trade_id else None,
+                    quantity=qty if trade_id else None, price=price,
                     realized_pnl=_num(cells.get("RealizedP/L")),
                     description=(f"[{trade_id}] " if trade_id else "") + desc[:200],
                     symbol=cells.get("Instrument") or None, external_id=trade_id,
@@ -349,16 +355,28 @@ def _assign(line: List[Word], cols: dict) -> Dict[str, str]:
     return {k: " ".join(v) for k, v in cells.items()}
 
 
+def _unit_factors(qty: float, price: float, conv: float, value: float) -> Tuple[float, float]:
+    """(contract multiplier, price scale) so that qty * price/scale * mult * conv ≈ value.
+
+    Saxo quotes London lines in pence while labelling them GBP, so a price
+    100x too big relative to the market value means pence (scale 100).
+    Options show up as a multiplier of 100 (or 10/1000)."""
+    import math
+    if not (qty and price and conv and value):
+        return 1.0, 1.0
+    ratio = abs(value) / abs(qty * price * conv)
+    candidates = [(1.0, 1.0), (10.0, 1.0), (100.0, 1.0), (1000.0, 1.0), (1.0, 100.0)]
+    return min(candidates, key=lambda c: abs(math.log(ratio / (c[0] / c[1]))))
+
+
 def _positions(lots: List[dict], warnings: List[str]) -> List[Position]:
     agg: Dict[str, dict] = {}
     for l in lots:
         m = l["m"]
         qty, conv = _num(m.group("qty")) or 0.0, _num(m.group("conv")) or 1.0
         op, cp, mv = _num(m.group("op")) or 0.0, _num(m.group("cp")) or 0.0, _num(m.group("mv")) or 0.0
-        mult = 1.0
-        if qty and cp and conv:
-            raw_mult = abs(mv) / abs(qty * cp * conv)
-            mult = min((1.0, 10.0, 100.0, 1000.0), key=lambda x: abs(x - raw_mult))
+        mult, scale = _unit_factors(qty, cp, conv, mv)
+        op, cp = op / scale, cp / scale          # pence -> pounds when scale == 100
         desc = l.get("desc") or ""
         if m.group("exp"):
             exp = _date(m.group("exp"))

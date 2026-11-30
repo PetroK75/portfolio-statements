@@ -48,6 +48,8 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
     pos = pos.copy()
     tick = dict(zip(tmap.get("instrument_key", []), tmap.get("yahoo_ticker", [])))
     div = dict(zip(tmap.get("instrument_key", []), tmap.get("price_divisor", [])))
+    shown_name = {k: n for k, n in zip(tmap.get("instrument_key", []), tmap.get("display_name", []))
+                  if isinstance(n, str) and n.strip()}
 
     # Overrides: account-specific beats global; latest wins.
     cost_ovr = {}
@@ -86,7 +88,9 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
         if src == "statement":
             if has_qty:
                 units = r.quantity * mult
-                p = r.close_price if pd.notna(r.close_price) else (mv / units if units else 0.0)
+                # the statement's market value is authoritative; per-unit prices can be in
+                # other units (e.g. pence), so derive the price from the value when we have it
+                p = (mv / units) if pd.notna(mv) and units else (r.close_price if pd.notna(r.close_price) else 0.0)
                 shown_price = p
             else:
                 units, p = 1.0, (mv if pd.notna(mv) else 0.0)   # value carried as-is
@@ -104,7 +108,8 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
 
         rows.append(dict(
             bank=r.bank, account=r.account_ref, instrument_key=r.instrument_key,
-            symbol=r.symbol, description=r.description, asset_class=r.asset_class,
+            symbol=r.symbol, description=shown_name.get(r.instrument_key) or r.description,
+            asset_class=r.asset_class,
             ticker=t, price_source=src, currency=ccy, quantity=r.quantity,
             price=shown_price, value=v_now, day_change=v_now - v_prev,
             day_pct=(p_last / p_prev - 1) if src == "live" and p_prev else np.nan,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from core import db
+from core import db, prices
 from core.parsers.saxo import suggest_yahoo
 from core.state import engine
 
@@ -26,21 +26,23 @@ else:
     instruments = (pos.groupby("instrument_key", as_index=False)
                    .agg(description=("description", "first"), symbol=("symbol", "first"),
                         banks=("bank", lambda s: ", ".join(sorted(set(s))))))
-grid = instruments.merge(tmap[["instrument_key", "yahoo_ticker"]] if not tmap.empty
-                         else pd.DataFrame(columns=["instrument_key", "yahoo_ticker"]),
+grid = instruments.merge(tmap[["instrument_key", "yahoo_ticker", "display_name"]].rename(
+                             columns={"display_name": "name (Yahoo)"}) if not tmap.empty
+                         else pd.DataFrame(columns=["instrument_key", "yahoo_ticker", "name (Yahoo)"]),
                          on="instrument_key", how="left")
 grid["suggested"] = [suggest_yahoo(s) if isinstance(s, str) else None for s in grid.get("symbol", [])]
 if grid["suggested"].notna().any():
     todo = grid[grid["yahoo_ticker"].isna() & grid["suggested"].notna()]
     if len(todo) and st.button(f"Fill {len(todo)} empty ticker(s) from suggestions"):
+        found = prices.names(tuple(sorted(set(todo["suggested"]))))
         for r in todo.itertuples():
-            db.upsert_ticker(eng, r.instrument_key, r.suggested, r.description, source="suggested")
+            db.upsert_ticker(eng, r.instrument_key, r.suggested, found.get(r.suggested), source="suggested")
         st.cache_data.clear()
         st.rerun()
     st.caption("Suggestions come from the exchange in the bank's symbol (e.g. EXS1:xetr → EXS1.DE). Check them.")
 edited = st.data_editor(
     grid, hide_index=True, width="stretch", key="tick_editor",
-    disabled=["instrument_key", "description", "symbol", "banks", "suggested"],
+    disabled=["instrument_key", "description", "symbol", "banks", "suggested", "name (Yahoo)"],
     column_config={"yahoo_ticker": st.column_config.TextColumn("Yahoo ticker")},
 )
 if st.button("Save tickers"):
@@ -51,10 +53,25 @@ if st.button("Save tickers"):
         old = before.get(r.instrument_key)
         old = old if isinstance(old, str) else ""
         if new != old:
-            db.upsert_ticker(eng, r.instrument_key, new or None, r.description)
+            name = prices.names((new,)).get(new) if new else None
+            db.upsert_ticker(eng, r.instrument_key, new or None, name)
             n += 1
     st.cache_data.clear()
     st.success(f"Saved {n} change(s).")
+
+mapped_now = db.read_table(eng, db.ticker_map)
+mapped_now = mapped_now[mapped_now["yahoo_ticker"].notna()] if not mapped_now.empty else mapped_now
+if len(mapped_now) and st.button("Refresh company names from Yahoo"):
+    prices.names.clear()
+    found = prices.names(tuple(sorted(set(mapped_now["yahoo_ticker"]))))
+    for r in mapped_now.itertuples():
+        if found.get(r.yahoo_ticker):
+            db.upsert_ticker(eng, r.instrument_key, r.yahoo_ticker, found[r.yahoo_ticker],
+                             r.price_divisor or 1.0, r.source or "manual")
+    st.cache_data.clear()
+    st.success(f"Updated {sum(1 for t in mapped_now['yahoo_ticker'] if found.get(t))} name(s).")
+st.caption("Names shown on the dashboard come from Yahoo for mapped tickers (only the ticker is sent); "
+           "unmapped holdings keep the statement's description.")
 
 # ---------------------------------------------------------------- overrides
 st.markdown("#### Cost-basis overrides")
