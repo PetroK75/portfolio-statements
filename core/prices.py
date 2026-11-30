@@ -202,3 +202,18 @@ def option_marks(specs: Tuple[tuple, ...]) -> Dict[str, dict]:
         if m:
             out[key] = m
     return out
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner="Fetching GBP exchange rates…")
+def gbp_rates(currencies: Tuple[str, ...], start: str) -> Dict[str, pd.Series]:
+    """Daily 'GBP per 1 unit' series per currency from Yahoo ({CCY}GBP=X)."""
+    out = {}
+    ccys = [c for c in currencies if c and c != "GBP"]
+    if not ccys:
+        return out
+    c = closes(tuple(f"{x}GBP=X" for x in ccys), start)
+    for x in ccys:
+        col = f"{x}GBP=X"
+        if col in c.columns:
+            out[x] = c[col].dropna()
+    return out

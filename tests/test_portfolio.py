@@ -120,3 +120,12 @@ def test_statement_priced_carries_statement_date():
     closes = pd.DataFrame({"USDEUR=X": [0.9, 0.92, 0.92]}, index=IDX)
     v = value_positions(pos, pd.DataFrame(), pd.DataFrame(), "EUR", closes, {}).iloc[0]
     assert str(v.price_as_of) == "2026-09-30" and not v.stale
+
+
+def test_gbp_cost_override_converted_to_reporting_currency():
+    pos = _pos().iloc[[0]]                                       # EUR holding, statement cost 15,000 EUR
+    ovr = pd.DataFrame(dict(id=[1], account_id=[np.nan], instrument_key=["DE0005933931"], field=["cost_basis"],
+                            value=[10000.0], currency=["GBP"], active=[1]))
+    closes = pd.DataFrame({"GBPEUR=X": [1.15, 1.2, 1.2]}, index=IDX)
+    v = value_positions(pos, pd.DataFrame(), ovr, "EUR", closes, {}).iloc[0]
+    assert v.cost_overridden and np.isclose(v.cost, 10000 * 1.2)

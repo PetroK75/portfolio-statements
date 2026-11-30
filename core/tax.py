@@ -1,0 +1,182 @@
+"""UK capital gains and income by tax year (working figures, not tax advice).
+
+Share matching (TCGA 1992 s104-106A, HMRC Capital Gains Manual CG51500+),
+applied per security to every disposal, in this order:
+  1. same-day rule  — acquisitions on the same day as the disposal
+                      (all same-day acquisitions/disposals are treated as one)
+  2. 30-day rule    — acquisitions in the 30 days after the disposal, earliest first
+  3. Section 104 pool — everything else, at the pool's average cost
+Costs include dealing costs (commission, stamp duty); proceeds are net of them.
+Everything is in GBP, converted at the rate on the transaction date.
+
+Opening lots (holdings brought in from outside the statements) enter the pool on
+their date. A rebased lot (e.g. 5 April 2017 market value under the 2017
+deemed-domicile rebasing) carries that value as its cost.
+
+Not covered here: options/derivatives, offshore funds' excess reportable income
+and non-reporting fund gains (taxed as income), currency gains, corporate actions.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from typing import Dict, List, Optional, Tuple
+
+
+def tax_year(d: date) -> str:
+    """UK tax year label, e.g. 2024-04-06..2025-04-05 -> '2024/25'."""
+    start = d.year if (d.month, d.day) >= (4, 6) else d.year - 1
+    return f"{start}/{str(start + 1)[-2:]}"
+
+
+@dataclass
+class Trade:
+    date: date
+    qty: float             # positive number of shares
+    gbp: float             # acquisitions: total cost incl. costs; disposals: net proceeds
+    ref: str = ""          # e.g. trade id or 'opening lot (rebased 5 Apr 2017)'
+
+
+@dataclass
+class MatchPart:
+    rule: str              # 'same day' | '30 day' | 'S104 pool'
+    qty: float
+    cost: float
+    ref: str
+
+
+@dataclass
+class Disposal:
+    security: str
+    date: date
+    qty: float
+    proceeds: float
+    cost: float = 0.0
+    parts: List[MatchPart] = field(default_factory=list)
+    unmatched_qty: float = 0.0      # sold more than held/known -> cost missing
+
+    @property
+    def gain(self) -> float:
+        return self.proceeds - self.cost
+
+    @property
+    def tax_year(self) -> str:
+        return tax_year(self.date)
+
+
+@dataclass
+class PoolState:
+    qty: float = 0.0
+    cost: float = 0.0
+
+
+def match_security(security: str, acquisitions: List[Trade], disposals: List[Trade]) -> Tuple[List[Disposal], PoolState]:
+    """Apply same-day, 30-day and Section 104 rules for one security."""
+    # aggregate per day (same-day acquisitions / disposals are single transactions)
+    acq_day: Dict[date, List[float]] = defaultdict(lambda: [0.0, 0.0])   # qty, cost
+    acq_refs: Dict[date, List[str]] = defaultdict(list)
+    for a in acquisitions:
+        acq_day[a.date][0] += a.qty
+        acq_day[a.date][1] += a.gbp
+        acq_refs[a.date].append(a.ref)
+    disp_day: Dict[date, List[float]] = defaultdict(lambda: [0.0, 0.0])  # qty, proceeds
+    for d in disposals:
+        disp_day[d.date][0] += d.qty
+        disp_day[d.date][1] += d.gbp
+
+    remaining = {d: [q, c] for d, (q, c) in acq_day.items()}   # unmatched acquisition qty/cost
+    results: Dict[date, Disposal] = {
+        d: Disposal(security, d, q, p) for d, (q, p) in disp_day.items()}
+    left = {d: q for d, (q, _) in disp_day.items()}
+
+    def take(day: date, qty: float, rule: str, disp: Disposal):
+        q, c = remaining[day]
+        unit = c / q if q else 0.0
+        cost = unit * qty
+        remaining[day] = [q - qty, c - cost]
+        disp.cost += cost
+        disp.parts.append(MatchPart(rule, qty, cost, f"{rule}: {day:%d %b %Y}"
+                                    + (f" ({', '.join(r for r in acq_refs[day] if r)})" if any(acq_refs[day]) else "")))
+
+    # 1) same day
+    for d in sorted(results):
+        if d in remaining and remaining[d][0] > 1e-12 and left[d] > 1e-12:
+            q = min(left[d], remaining[d][0])
+            take(d, q, "same day", results[d])
+            left[d] -= q
+    # 2) 30 days after, earliest acquisition first; earlier disposals take priority
+    for d in sorted(results):
+        for a_day in sorted(x for x in remaining if d < x <= d + timedelta(days=30)):
+            if left[d] <= 1e-12:
+                break
+            if remaining[a_day][0] > 1e-12:
+                q = min(left[d], remaining[a_day][0])
+                take(a_day, q, "30 day", results[d])
+                left[d] -= q
+    # 3) Section 104 pool, chronological replay
+    pool = PoolState()
+    events = sorted(set(remaining) | set(results))
+    for day in events:
+        if day in remaining and remaining[day][0] > 1e-12:     # acquisitions join the pool first...
+            pool.qty += remaining[day][0]
+            pool.cost += remaining[day][1]
+        if day in results and left[day] > 1e-12:              # ...then same-day disposals draw on it
+            disp = results[day]
+            q = min(left[day], pool.qty)
+            if q > 1e-12:
+                cost = pool.cost * q / pool.qty
+                pool.qty -= q
+                pool.cost -= cost
+                disp.cost += cost
+                disp.parts.append(MatchPart("S104 pool", q, cost, "S104 pool (average cost)"))
+                left[day] -= q
+            if left[day] > 1e-9:
+                disp.unmatched_qty = left[day]
+    return [results[d] for d in sorted(results)], pool
+
+
+@dataclass
+class YearSummary:
+    tax_year: str
+    disposals: int = 0
+    proceeds: float = 0.0
+    cost: float = 0.0
+    gains: float = 0.0
+    losses: float = 0.0
+
+    @property
+    def net(self) -> float:
+        return self.gains + self.losses
+
+
+def summarise(disposals: List[Disposal]) -> Dict[str, YearSummary]:
+    out: Dict[str, YearSummary] = {}
+    for d in disposals:
+        y = out.setdefault(d.tax_year, YearSummary(d.tax_year))
+        y.disposals += 1
+        y.proceeds += d.proceeds
+        y.cost += d.cost
+        if d.gain >= 0:
+            y.gains += d.gain
+        else:
+            y.losses += d.gain
+    return dict(sorted(out.items()))
+
+
+# --------------------------------------------------------------------------- #
+# FX
+# --------------------------------------------------------------------------- #
+def to_gbp(amount: float, ccy: str, on: date, rates: Dict[str, "pd.Series"]) -> Optional[float]:
+    """Convert at the GBP rate on (or the last rate before) `on`. rates[ccy] is a
+    daily Series of 'GBP per 1 ccy' indexed by Timestamp."""
+    import pandas as pd
+    if ccy in (None, "", "GBP"):
+        return amount
+    s = rates.get(ccy)
+    if s is None or s.empty:
+        return None
+    s = s[s.index <= pd.Timestamp(on)]
+    if s.empty:
+        return None
+    return amount * float(s.iloc[-1])

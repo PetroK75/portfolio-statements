@@ -162,6 +162,24 @@ manual_items = Table(
     Column("active", Boolean, default=True, nullable=False),
 )
 
+opening_lots = Table(
+    "opening_lots", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("instrument_key", String(80), index=True),      # set when mapped to a held/traded instrument
+    Column("description", String(255)),                   # as given (e.g. previous broker's name)
+    Column("lot_date", Date, nullable=False),              # acquisition date, or 2017-04-05 when rebased
+    Column("quantity", Float),                             # blank = infer from later sales + current holding
+    Column("gbp_cost", Float, nullable=False),
+    Column("basis", String(20), nullable=False),           # "purchased" | "rebased"
+    Column("notes", Text),
+)
+
+account_settings = Table(
+    "account_settings", metadata,
+    Column("account_id", Integer, ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True),
+    Column("wrapper", String(20), nullable=False, default="taxable"),   # taxable | ISA | SIPP | other-exempt
+)
+
 ALL_TABLES = [t.name for t in metadata.sorted_tables]
 
 
@@ -480,3 +498,19 @@ def replace_rows(engine: Engine, table: Table, df: pd.DataFrame, key: str = "id"
         gone = existing - keep
         if gone:
             conn.execute(delete(table).where(table.c[key].in_(gone)))
+
+
+def account_wrappers(engine: Engine) -> pd.DataFrame:
+    with engine.connect() as conn:
+        q = (select(accounts.c.id.label("account_id"), accounts.c.bank, accounts.c.account_ref,
+                    func.coalesce(account_settings.c.wrapper, "taxable").label("wrapper"))
+             .select_from(accounts.outerjoin(account_settings, account_settings.c.account_id == accounts.c.id)))
+        return pd.read_sql(q, conn)
+
+
+def set_wrapper(engine: Engine, account_id: int, wrapper: str) -> None:
+    with engine.begin() as conn:
+        if conn.execute(select(account_settings.c.account_id).where(account_settings.c.account_id == account_id)).first():
+            conn.execute(update(account_settings).where(account_settings.c.account_id == account_id).values(wrapper=wrapper))
+        else:
+            conn.execute(insert(account_settings).values(account_id=account_id, wrapper=wrapper))

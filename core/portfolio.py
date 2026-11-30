@@ -74,7 +74,8 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
     if not ovr.empty:
         o = ovr[ovr["active"].astype(bool) & (ovr["field"] == "cost_basis")].sort_values("id")
         for r in o.itertuples():
-            cost_ovr[(r.account_id if pd.notna(r.account_id) else None, r.instrument_key)] = r.value
+            ccy_o = r.currency if isinstance(getattr(r, "currency", None), str) and r.currency else None
+            cost_ovr[(r.account_id if pd.notna(r.account_id) else None, r.instrument_key)] = (r.value, ccy_o)
 
     rows = []
     for r in pos.itertuples():
@@ -140,9 +141,10 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
         v_prev = units * p_prev * f_prev
         v_m = units * p_m * f_m
 
-        cost_local = cost_ovr.get((r.account_id, r.instrument_key),
-                                  cost_ovr.get((None, r.instrument_key), r.cost_basis))
-        cf = fx_points(r.currency, rep, closes)[0]   # cost at today's FX (simplification)
+        ov = cost_ovr.get((r.account_id, r.instrument_key), cost_ovr.get((None, r.instrument_key)))
+        cost_local, cost_ccy = (ov if ov else (r.cost_basis, None))
+        cost_ccy = cost_ccy or r.currency            # an override may carry its own currency (e.g. GBP)
+        cf = fx_points(cost_ccy, rep, closes)[0]     # cost at today's FX (simplification)
         cost = cost_local * cf if cost_local is not None and pd.notna(cost_local) else np.nan
 
         rows.append(dict(

@@ -37,6 +37,7 @@ mapped = tuple(sorted({t for k, t in tick_of.items() if k in held and not prices
                        and not automap.option_parts(k)}))
 qccy = prices.quote_currencies(mapped) if mapped else {}
 ccys = set(pos.get("currency", [])) | set(cash.get("currency", [])) | set(manual.get("currency", []))
+ccys |= set(ovr["currency"].dropna()) if not ovr.empty and "currency" in ovr else set()
 ccys |= {("GBP" if c == "GBp" else c) for c in qccy.values() if c}
 # history back to the oldest statement date (value-only holdings are repriced from it), at least ~3 months
 oldest = pd.to_datetime(pos["as_of"]).min() if not pos.empty else pd.Timestamp.today()

@@ -71,6 +71,24 @@ naming any holding that is still at a statement price.
   the market mid. Index options are European; for American stock options
   Black-Scholes is labelled an approximation.
 
+## Tax (UK) tab
+
+Working figures by UK tax year (6 April - 5 April) in GBP at each transaction
+date's rate - not tax advice.
+
+- **Capital gains**: HMRC share matching per security - same day, then the
+  next 30 days (earliest first, earlier disposals first), then the Section 104
+  pool at average cost. Costs include dealing costs; proceeds are net. Each
+  disposal shows its matching trail; CSV download per year.
+- **Opening lots** for holdings brought in from elsewhere (CSV import), e.g.
+  5 April 2017 rebased values under the 2017 deemed-domicile rebasing. A blank
+  quantity is inferred from later sales plus what is still held.
+- **Income**: dividends, foreign tax withheld and interest per tax year.
+- **Accounts** can be marked ISA / SIPP / exempt and are then left out.
+- Not covered yet: options, offshore funds' excess reportable income and
+  non-reporting fund gains, currency gains, corporate actions. Saxo PDF trades
+  need the Saxo trades export to be linked to securities.
+
 ## Local development
 
 ```bash

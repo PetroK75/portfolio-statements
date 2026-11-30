@@ -89,7 +89,7 @@ st.caption("Names shown on the dashboard come from Yahoo for mapped tickers (onl
 
 # ---------------------------------------------------------------- overrides
 st.markdown("#### Cost-basis overrides")
-st.caption("Total cost in the instrument's currency. Use for positions the bank reports at zero or wrong cost "
+st.caption("Total cost, in the chosen currency (blank = the instrument's own). Use for positions the bank reports at zero or wrong cost "
            "(e.g. SPX option structures). Leave account_id empty to apply to all accounts.")
 ovr = db.read_table(eng, db.overrides)
 if ovr.empty:
@@ -104,6 +104,8 @@ ovr_edit = st.data_editor(
         "instrument_key": st.column_config.SelectboxColumn(options=keys, required=True),
         "field": st.column_config.SelectboxColumn(options=["cost_basis"], default="cost_basis", required=True),
         "value": st.column_config.NumberColumn(required=True, format="%.2f"),
+        "currency": st.column_config.SelectboxColumn(options=["", "GBP", "EUR", "USD", "CHF", "CAD"],
+                                                     help="Currency of the value; blank = the holding's own currency"),
         "active": st.column_config.CheckboxColumn(default=True),
     },
 )

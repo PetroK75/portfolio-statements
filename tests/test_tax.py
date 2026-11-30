@@ -1,0 +1,151 @@
+"""Hand-worked examples for the UK share-matching rules (same day, 30 day, S104)."""
+from datetime import date
+
+import pandas as pd
+import pytest
+
+from core.tax import Trade, match_security, summarise, tax_year, to_gbp
+
+
+def D(s):
+    return date.fromisoformat(s)
+
+
+def test_tax_year_boundaries():
+    assert tax_year(D("2024-04-05")) == "2023/24"
+    assert tax_year(D("2024-04-06")) == "2024/25"
+    assert tax_year(D("2025-01-15")) == "2024/25"
+
+
+def test_section_104_average_cost():
+    # pool: 1,000 for £2,000 + 500 for £1,500 = 1,500 for £3,500; sell 600 -> cost 600/1500 x 3,500 = £1,400
+    res, pool = match_security("X", [Trade(D("2020-01-10"), 1000, 2000), Trade(D("2021-06-01"), 500, 1500)],
+                               [Trade(D("2022-03-01"), 600, 2400)])
+    d = res[0]
+    assert d.cost == pytest.approx(1400) and d.gain == pytest.approx(1000) and d.tax_year == "2021/22"
+    assert [p.rule for p in d.parts] == ["S104 pool"]
+    assert pool.qty == pytest.approx(900) and pool.cost == pytest.approx(2100)
+
+
+def test_same_day_rule_first():
+    # pool 1,000 @ £1; same day: buy 200 for £400, sell 300 for £900 -> 200 same-day (£400) + 100 pool (£100)
+    res, pool = match_security("X", [Trade(D("2020-01-01"), 1000, 1000), Trade(D("2023-07-03"), 200, 400)],
+                               [Trade(D("2023-07-03"), 300, 900)])
+    d = res[0]
+    assert [(p.rule, p.qty) for p in d.parts] == [("same day", 200), ("S104 pool", 100)]
+    assert d.cost == pytest.approx(500) and d.gain == pytest.approx(400)
+    assert pool.qty == pytest.approx(900) and pool.cost == pytest.approx(900)
+
+
+def test_thirty_day_rule_bed_and_breakfast():
+    # sell 500 for £1,500 on 1 May; buy back 500 for £1,400 on 20 May -> matched, gain £100; pool untouched
+    res, pool = match_security("X", [Trade(D("2020-01-01"), 1000, 1000), Trade(D("2023-05-20"), 500, 1400)],
+                               [Trade(D("2023-05-01"), 500, 1500)])
+    assert [p.rule for p in res[0].parts] == ["30 day"] and res[0].gain == pytest.approx(100)
+    assert pool.qty == pytest.approx(1000) and pool.cost == pytest.approx(1000)
+
+
+def test_thirty_day_window_ends_on_day_30():
+    # 31 May is day 30 after 1 May (matched); 1 June is day 31 (goes to the pool)
+    inside, _ = match_security("X", [Trade(D("2020-01-01"), 100, 100), Trade(D("2023-05-31"), 100, 300)],
+                               [Trade(D("2023-05-01"), 100, 250)])
+    outside, pool = match_security("X", [Trade(D("2020-01-01"), 100, 100), Trade(D("2023-06-01"), 100, 300)],
+                                   [Trade(D("2023-05-01"), 100, 250)])
+    assert inside[0].parts[0].rule == "30 day" and inside[0].cost == pytest.approx(300)
+    assert outside[0].parts[0].rule == "S104 pool" and outside[0].cost == pytest.approx(100)
+    assert pool.qty == pytest.approx(100) and pool.cost == pytest.approx(300)
+
+
+def test_earlier_disposal_has_priority_for_30_day_acquisitions():
+    # sell 300 (10 Jan) and 200 (20 Jan); buy 400 for £1,200 on 25 Jan
+    # -> first disposal takes 300 (£900); second takes 100 (£300) + 100 from the pool (£100)
+    res, pool = match_security("X", [Trade(D("2020-01-01"), 1000, 1000), Trade(D("2024-01-25"), 400, 1200)],
+                               [Trade(D("2024-01-10"), 300, 600), Trade(D("2024-01-20"), 200, 500)])
+    a, b = res
+    assert [(p.rule, p.qty) for p in a.parts] == [("30 day", 300)] and a.cost == pytest.approx(900)
+    assert [(p.rule, p.qty) for p in b.parts] == [("30 day", 100), ("S104 pool", 100)]
+    assert b.cost == pytest.approx(400)
+    assert pool.qty == pytest.approx(900) and pool.cost == pytest.approx(900)
+
+
+def test_same_day_beats_an_earlier_disposals_30_day_claim():
+    # sell 100 on 10 Jan; on 20 Jan buy 100 and sell 100 -> the 20 Jan purchase matches its own day first
+    res, _ = match_security("X", [Trade(D("2020-01-01"), 100, 100), Trade(D("2024-01-20"), 100, 500)],
+                            [Trade(D("2024-01-10"), 100, 400), Trade(D("2024-01-20"), 100, 450)])
+    first, second = res
+    assert first.parts[0].rule == "S104 pool" and first.cost == pytest.approx(100)
+    assert second.parts[0].rule == "same day" and second.cost == pytest.approx(500)
+
+
+def test_rebased_opening_lot():
+    # opening lot: 1,000 shares at a 5 Apr 2017 value of £20,000; sold in full for £30,000 on 1 May 2024
+    res, pool = match_security("EXAMPLE", [Trade(D("2017-04-05"), 1000, 20000.0, "opening lot (rebased 5 Apr 2017)")],
+                               [Trade(D("2024-05-01"), 1000, 30000)])
+    assert res[0].gain == pytest.approx(10000) and res[0].tax_year == "2024/25"
+    assert pool.qty == pytest.approx(0)
+
+
+def test_selling_more_than_known_is_flagged():
+    res, _ = match_security("X", [Trade(D("2022-01-01"), 100, 100)], [Trade(D("2023-01-01"), 150, 300)])
+    assert res[0].unmatched_qty == pytest.approx(50) and res[0].cost == pytest.approx(100)
+
+
+def test_summarise_by_year():
+    res, _ = match_security("X", [Trade(D("2020-01-01"), 300, 300)],
+                            [Trade(D("2023-06-01"), 100, 250), Trade(D("2024-03-01"), 100, 50), Trade(D("2024-05-01"), 100, 300)])
+    s = summarise(res)
+    assert list(s) == ["2023/24", "2024/25"]
+    assert s["2023/24"].gains == pytest.approx(150) and s["2023/24"].losses == pytest.approx(-50)
+    assert s["2023/24"].net == pytest.approx(100) and s["2024/25"].net == pytest.approx(200)
+
+
+def test_to_gbp_uses_rate_on_or_before_date():
+    rates = {"USD": pd.Series([0.80, 0.78], index=pd.to_datetime(["2024-01-02", "2024-01-05"]))}
+    assert to_gbp(100, "USD", D("2024-01-04"), rates) == pytest.approx(80)    # weekend/holiday -> last rate
+    assert to_gbp(100, "USD", D("2024-01-05"), rates) == pytest.approx(78)
+    assert to_gbp(100, "GBP", D("2024-01-05"), rates) == 100
+    assert to_gbp(100, "USD", D("2023-12-01"), rates) is None
+
+
+# --------------------------------------------------------------- report builder
+from core.tax_report import build  # noqa: E402
+
+
+def _tx(rows):
+    return pd.DataFrame(rows, columns=["account_id", "trade_date", "tx_type", "instrument_key", "quantity",
+                                       "amount", "currency", "symbol", "description"])
+
+
+RATES = {"USD": pd.Series([0.8], index=pd.to_datetime(["2020-01-01"])),
+         "EUR": pd.Series([0.85], index=pd.to_datetime(["2020-01-01"]))}
+
+
+def test_report_gains_income_and_exclusions():
+    tx = _tx([
+        (1, "2023-05-01", "buy", "US0000000001", 100, -1000, "USD", "AAA", ""),     # cost £800
+        (1, "2024-06-01", "sell", "US0000000001", -100, 1500, "USD", "AAA", ""),    # proceeds £1,200
+        (1, "2024-06-15", "dividend", None, None, 50, "USD", None, ""),
+        (1, "2024-06-15", "withholding_tax", None, None, -7.5, "USD", None, ""),
+        (2, "2024-07-01", "sell", "US0000000002", -10, 999, "USD", "ISA", ""),      # ISA account -> excluded
+        (1, "2024-08-01", "buy", None, None, -500, "EUR", None, "Saxo PDF trade"),  # not linked
+    ])
+    wrappers = pd.DataFrame({"account_id": [1, 2], "wrapper": ["taxable", "ISA"]})
+    rep = build(tx, pd.DataFrame(), pd.DataFrame(), wrappers, RATES)
+    assert len(rep.disposals) == 1 and rep.disposals[0].gain == pytest.approx(400)
+    assert rep.years["2024/25"].net == pytest.approx(400)
+    inc = rep.income.groupby("kind")["gbp"].sum()
+    assert inc["Dividends"] == pytest.approx(40) and inc["Foreign tax withheld"] == pytest.approx(-6)
+    assert any("ISA" in n for n in rep.notes) and any("aren't linked" in n for n in rep.notes)
+
+
+def test_report_opening_lot_quantity_inferred():
+    # transferred holding: rebased lot without quantity; 300 sold later, 200 still held -> 500 inferred
+    tx = _tx([(1, "2024-06-01", "sell", "JE0000000001", -300, 3000, "GBP", "EXM", "")])
+    pos = pd.DataFrame([{"account_id": 1, "instrument_key": "JE0000000001", "quantity": 200,
+                         "description": "Example Mining", "symbol": "EXM:xlon"}])
+    lots = pd.DataFrame([{"instrument_key": "JE0000000001", "description": "5'000 OLDCO",
+                          "lot_date": "2017-04-05", "quantity": None, "gbp_cost": 5000.0, "basis": "rebased"}])
+    rep = build(tx, pos, lots, pd.DataFrame(), RATES)
+    d = rep.disposals[0]
+    assert d.cost == pytest.approx(3000) and d.gain == pytest.approx(0)    # 300/500 x £5,000
+    assert rep.pools["JE0000000001"][0] == pytest.approx(200) and rep.pools["JE0000000001"][1] == pytest.approx(2000)
