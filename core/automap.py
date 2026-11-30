@@ -1,0 +1,99 @@
+"""Find a Yahoo ticker for every held instrument, so every holding is priced live.
+
+Order per instrument:
+  options  -> parse underlying/expiry/strike/put-call, find the contract in
+              Yahoo's option chain (e.g. SPXW261218P05000000)
+  others   -> 1) exchange-based suggestion from the bank symbol (EXS1:xetr -> EXS1.DE),
+                 accepted only if Yahoo returns prices in the holding's currency
+              2) ISIN search on Yahoo, preferring a listing in that currency
+              3) the bank symbol as-is (e.g. IBKR 'AAPL'), same currency check
+Only identifiers (symbols, ISINs, contract codes) are sent to Yahoo.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import Callable, List, Optional
+
+import pandas as pd
+
+SAXO_OPT = re.compile(r"^Saxo:OPT:(?P<und>[A-Z]+):(?P<exp>\d{4}-\d{2}-\d{2}):(?P<strike>[\d.]+):(?P<pc>[CP])$")
+IBKR_OPT = re.compile(r"^IBKR:(?P<und>[A-Z]+)W?\s+(?P<exp>\d{2}[A-Z]{3}\d{2})\s+(?P<strike>[\d.]+)\s+(?P<pc>[CP])$")
+
+
+@dataclass
+class Lookups:
+    suggest: Callable[[str], Optional[str]]
+    check: Callable[[str, Optional[str]], bool]
+    search_isin: Callable[[str, Optional[str]], Optional[str]]
+    resolve_option: Callable[[str, date, float, str], Optional[str]]
+
+
+def default_lookups() -> Lookups:
+    from core import prices
+    from core.parsers.saxo import suggest_yahoo
+    return Lookups(suggest=suggest_yahoo, check=prices.check_ticker,
+                   search_isin=prices.search_isin, resolve_option=prices.resolve_option)
+
+
+def option_parts(instrument_key: str):
+    m = SAXO_OPT.match(instrument_key)
+    if m:
+        return m["und"], date.fromisoformat(m["exp"]), float(m["strike"]), m["pc"]
+    m = IBKR_OPT.match(instrument_key)
+    if m:
+        return m["und"], datetime.strptime(m["exp"].title(), "%d%b%y").date(), float(m["strike"]), m["pc"]
+    return None
+
+
+def find_ticker(row: dict, lk: Lookups) -> tuple:
+    """(ticker or None, how) for one instrument row with keys
+    instrument_key, symbol, isin, currency."""
+    key, sym, ccy = row["instrument_key"], row.get("symbol") or "", row.get("currency")
+    isin = row.get("isin") if isinstance(row.get("isin"), str) else None
+    opt = option_parts(key)
+    if opt:
+        t = lk.resolve_option(*opt)
+        return (t, "option chain") if t else (None, "option not found in Yahoo chain")
+    s = lk.suggest(sym) if ":" in sym else None
+    if s and lk.check(s, ccy):
+        return s, "exchange suggestion"
+    if isin:
+        t = lk.search_isin(isin, ccy)
+        if t:
+            return t, "ISIN search"
+    if sym and ":" not in sym and " " not in sym and lk.check(sym, ccy):
+        return sym, "bank symbol"
+    return None, "no Yahoo listing found in " + (ccy or "?")
+
+
+def plan(positions: pd.DataFrame, ticker_map: pd.DataFrame, lk: Lookups, only_missing: bool = True) -> List[dict]:
+    """One result per distinct instrument that needs a ticker."""
+    mapped = set()
+    if only_missing and not ticker_map.empty:
+        mapped = set(ticker_map.loc[ticker_map["yahoo_ticker"].notna(), "instrument_key"])
+    if positions.empty:
+        return []
+    inst = positions.drop_duplicates("instrument_key")
+    out = []
+    for r in inst.to_dict("records"):
+        if r["instrument_key"] in mapped:
+            continue
+        t, how = find_ticker(r, lk)
+        out.append({"instrument_key": r["instrument_key"], "symbol": r.get("symbol"),
+                    "ticker": t, "how": how})
+    return out
+
+
+def apply(engine, results: List[dict], names: Callable = None) -> int:
+    """Save found tickers (with Yahoo names when available). Returns count saved."""
+    from core import db
+    found = [r for r in results if r["ticker"]]
+    nm = {}
+    if names and found:
+        stock_tickers = tuple(sorted({r["ticker"] for r in found if not re.match(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$", r["ticker"])}))
+        nm = names(stock_tickers) if stock_tickers else {}
+    for r in found:
+        db.upsert_ticker(engine, r["instrument_key"], r["ticker"], nm.get(r["ticker"]), source="auto")
+    return len(found)

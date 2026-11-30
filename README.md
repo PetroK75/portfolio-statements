@@ -26,7 +26,9 @@ core/parsers/saxo.py       Saxo Aggregated Amounts Excel (values only, no quanti
 core/parsers/__init__.py   parser registry + format detection
 core/db.py                 schema (SQLAlchemy Core) + reads/writes
 core/portfolio.py          valuation: live/statement price, FX, overrides, day/MTD
-core/prices.py             Yahoo Finance closes + FX (cached 15 min)
+core/prices.py             Yahoo closes + FX (cached 60 s), ticker/ISIN lookup, option chains
+core/options.py            option marks: Yahoo bid/ask mid, else Black-Scholes (vol calibrated to quotes)
+core/automap.py            finds a Yahoo ticker for every holding (exchange, ISIN, option contract)
 views/                     Dashboard, Import, Mapping & overrides, Other holdings
 tests/                     pytest, synthetic fixtures only
 ```
@@ -48,6 +50,26 @@ tests/                     pytest, synthetic fixtures only
 Tables are created automatically on first run. On Postgres, Row Level Security
 is enabled with no policies, so Supabase's public REST API can't read anything.
 The app connects directly with the database password.
+
+## Live marking
+
+Every holding is meant to be priced live; the dashboard shows a red banner
+naming any holding that is still at a statement price.
+
+- **Tickers** are found automatically after each import (and via *Auto-map
+  tickers*): exchange suggestion checked for price data in the holding's
+  currency, then ISIN search (trying the fund's other venues in that
+  currency), then the bank symbol. Only identifiers are sent to Yahoo.
+- **Prices** are refreshed every 60 seconds (or on *Refresh prices*); each
+  holding shows the date of its price and a stale flag if a live price is
+  older than 3 business days.
+- **Options** are marked at the Yahoo bid/ask midpoint when quoted; otherwise
+  by Black-Scholes with live spot, the 13-week T-bill rate, a per-index
+  dividend yield and volatility implied from the live mids of the other
+  quoted strikes in the same expiry (falling back to Yahoo's IV field, then
+  VIX). In a live test against SPX quotes the fallback came within 0.3-3% of
+  the market mid. Index options are European; for American stock options
+  Black-Scholes is labelled an approximation.
 
 ## Local development
 

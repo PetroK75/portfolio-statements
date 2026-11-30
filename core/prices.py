@@ -1,8 +1,11 @@
-"""Market data from Yahoo Finance. Only tickers and FX pairs are sent to Yahoo —
-never quantities, values or account details."""
+"""Market data from Yahoo Finance. Only tickers, FX pairs, ISINs and option
+contract codes are sent to Yahoo — never quantities, values or account details."""
 from __future__ import annotations
 
-from typing import Dict, Iterable, Tuple
+import re
+from collections import defaultdict
+from datetime import date
+from typing import Dict, Iterable, Optional, Tuple
 
 import pandas as pd
 import streamlit as st
@@ -12,7 +15,7 @@ def fx_ticker(ccy: str, rep: str) -> str:
     return f"{ccy}{rep}=X"
 
 
-@st.cache_data(ttl=900, show_spinner="Fetching prices…")
+@st.cache_data(ttl=60, show_spinner="Fetching live prices…")
 def closes(tickers: Tuple[str, ...], start: str) -> pd.DataFrame:
     """Daily closes from `start` (YYYY-MM-DD) to today; columns = tickers."""
     if not tickers:
@@ -59,4 +62,143 @@ def names(tickers: Tuple[str, ...]) -> Dict[str, str]:
                 out[t] = str(n).strip()
         except Exception:
             continue
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Ticker discovery
+# --------------------------------------------------------------------------- #
+def _norm_ccy(c: Optional[str]) -> Optional[str]:
+    if not c:
+        return None
+    return "GBP" if c in ("GBp", "GBX") else c.upper()
+
+
+def check_ticker(ticker: str, currency: Optional[str] = None) -> bool:
+    """True if Yahoo returns recent prices for `ticker` (in `currency`, if given)."""
+    import yfinance as yf
+    try:
+        h = yf.Ticker(ticker).history(period="10d", auto_adjust=False)
+        if h.empty or h["Close"].dropna().empty:
+            return False
+        if currency:
+            qc = _norm_ccy(yf.Ticker(ticker).fast_info["currency"])
+            return qc == _norm_ccy(currency)
+        return True
+    except Exception:
+        return False
+
+
+CCY_SUFFIXES = {"EUR": [".AS", ".DE", ".MI", ".PA", ".F"], "GBP": [".L"], "USD": ["", ".L"],
+                "CHF": [".SW"], "CAD": [".TO"], "SEK": [".ST"], "DKK": [".CO"], "NOK": [".OL"]}
+
+
+def search_isin(isin: str, currency: Optional[str] = None) -> Optional[str]:
+    """Yahoo ticker for an ISIN. Yahoo's search often returns a single listing, so
+    the same base symbol is also tried on exchanges trading in `currency`; if no
+    listing in that currency has prices, the found listing is used (FX-converted)."""
+    import yfinance as yf
+    try:
+        quotes = yf.Search(isin, max_results=10, news_count=0).quotes
+    except Exception:
+        return None
+    cands = [q.get("symbol") for q in quotes
+             if q.get("symbol") and q.get("quoteType") in ("EQUITY", "ETF", "MUTUALFUND")]
+    for t in cands[:6]:
+        if check_ticker(t, currency):
+            return t
+    for t in cands[:3]:                                    # same fund, other venue in our currency
+        base = t.split(".")[0]
+        for suf in CCY_SUFFIXES.get(_norm_ccy(currency) or "", []):
+            if base + suf != t and check_ticker(base + suf, currency):
+                return base + suf
+    for t in cands[:3]:                                    # last resort: any currency, priced
+        if check_ticker(t, None):
+            return t
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Options: OCC contract codes, marks from Yahoo's option chain
+# --------------------------------------------------------------------------- #
+OPTION_UNDERLYING = {"SPX": "^SPX", "SPXW": "^SPX", "XSP": "^XSP", "NDX": "^NDX", "NDXP": "^NDX",
+                     "RUT": "^RUT", "RUTW": "^RUT", "VIX": "^VIX"}
+OCC_RE = re.compile(r"^(?P<root>[A-Z]{1,6})(?P<ymd>\d{6})(?P<pc>[CP])(?P<strike>\d{8})$")
+
+
+def occ_symbol(root: str, expiry: date, pc: str, strike: float) -> str:
+    return f"{root}{expiry:%y%m%d}{pc}{int(round(strike * 1000)):08d}"
+
+
+def is_option_symbol(ticker: Optional[str]) -> bool:
+    return bool(ticker and OCC_RE.match(ticker))
+
+
+def _chain(underlying: str, expiry: date):
+    import yfinance as yf
+    ch = yf.Ticker(underlying).option_chain(expiry.strftime("%Y-%m-%d"))
+    return pd.concat([ch.calls.assign(type="C"), ch.puts.assign(type="P")], ignore_index=True)
+
+
+def resolve_option(und: str, expiry: date, strike: float, pc: str) -> Optional[str]:
+    """Find the contract code Yahoo uses (e.g. SPXW261218P05000000) for an option."""
+    yu = OPTION_UNDERLYING.get(und, und)
+    try:
+        df = _chain(yu, expiry)
+    except Exception:
+        return None
+    roots = [und] + [r for r in OPTION_UNDERLYING if r.startswith(und) and r != und]
+    for root in roots:                       # e.g. SPX (AM-settled) before SPXW (PM)
+        sym = occ_symbol(root, expiry, pc, strike)
+        if (df["contractSymbol"] == sym).any():
+            return sym
+    return None
+
+
+def yahoo_market():
+    """Market-data accessors for the option pricer, memoised for one pricing run."""
+    import yfinance as yf
+    from core.options import Market
+    memo = {}
+
+    def spot(u):
+        if ("spot", u) not in memo:
+            try:
+                h = yf.Ticker(u).history(period="7d", auto_adjust=False)["Close"].dropna()
+                memo[("spot", u)] = (float(h.iloc[-1]), float(h.iloc[-2]) if len(h) > 1 else float(h.iloc[-1]))
+            except Exception:
+                memo[("spot", u)] = None
+        return memo[("spot", u)]
+
+    def chain(u, exp):
+        if ("chain", u, exp) not in memo:
+            try:
+                memo[("chain", u, exp)] = _chain(u, exp).to_dict("records")
+            except Exception:
+                memo[("chain", u, exp)] = None
+        return memo[("chain", u, exp)]
+
+    def rate():
+        s = spot("^IRX")
+        return s[0] / 100 if s else None
+
+    def vix():
+        s = spot("^VIX")
+        return s[0] / 100 if s else None
+
+    return Market(spot=spot, chain=chain, rate=rate, vix=vix)
+
+
+@st.cache_data(ttl=60, show_spinner="Pricing options…")
+def option_marks(specs: Tuple[tuple, ...]) -> Dict[str, dict]:
+    """specs: (instrument_key, underlying, expiry ISO, strike, 'C'|'P', contract code or None).
+    Returns {instrument_key: mark} — Yahoo mid when quoted, else Black-Scholes."""
+    from core.options import mark
+    mkt = yahoo_market()
+    out = {}
+    for key, und, exp, strike, pc, contract in specs:
+        m = mark(und, date.fromisoformat(exp), float(strike), pc, contract,
+                 OPTION_UNDERLYING.get(und, "^" + und if und in ("SPX", "NDX", "RUT") else und), mkt)
+        if m:
+            out[key] = m
     return out

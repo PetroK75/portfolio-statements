@@ -3,7 +3,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from core import db, prices
+from core import automap, db, prices
 from core.portfolio import value_cash, value_positions
 from core.state import engine, reporting_currency
 
@@ -22,8 +22,19 @@ if pos.empty and cash.empty and manual.empty:
     st.stop()
 
 held = set(pos["instrument_key"]) if not pos.empty else set()
-mapped = tuple(sorted({t for k, t in zip(tmap.get("instrument_key", []), tmap.get("yahoo_ticker", []))
-                       if k in held and isinstance(t, str) and t}))
+tick_of = {k: t for k, t in zip(tmap.get("instrument_key", []), tmap.get("yahoo_ticker", []))
+           if isinstance(t, str) and t}
+# options are priced by the option pricer (Yahoo mid, else Black-Scholes), not by daily closes
+opt_specs = []
+for k in sorted(held):
+    parts = automap.option_parts(k)
+    if parts:
+        und, exp, strike, pc = parts
+        c = tick_of.get(k) if prices.is_option_symbol(tick_of.get(k)) else None
+        opt_specs.append((k, und, exp.isoformat(), strike, pc, c))
+marks = prices.option_marks(tuple(opt_specs)) if opt_specs else {}
+mapped = tuple(sorted({t for k, t in tick_of.items() if k in held and not prices.is_option_symbol(t)
+                       and not automap.option_parts(k)}))
 qccy = prices.quote_currencies(mapped) if mapped else {}
 ccys = set(pos.get("currency", [])) | set(cash.get("currency", [])) | set(manual.get("currency", []))
 ccys |= {("GBP" if c == "GBp" else c) for c in qccy.values() if c}
@@ -32,7 +43,7 @@ oldest = pd.to_datetime(pos["as_of"]).min() if not pos.empty else pd.Timestamp.t
 start = min(oldest - pd.Timedelta(days=7), pd.Timestamp.today() - pd.Timedelta(days=95))
 closes = prices.closes(mapped + prices.needed_fx(ccys, rep), start.strftime("%Y-%m-%d"))
 
-vp = value_positions(pos, tmap, ovr, rep, closes, qccy)
+vp = value_positions(pos, tmap, ovr, rep, closes, qccy, option_marks=marks)
 vc = value_cash(cash, manual, rep, closes)
 
 
@@ -59,8 +70,12 @@ c4.metric(f"Unrealised P&L ({rep})", fmt(unrl))
 if not vp.empty:
     stale = vp[vp.price_source == "statement"]
     if len(stale):
-        st.caption(f"{len(stale)} position(s) valued at statement price (no Yahoo ticker mapped) — "
-                   "map them on the Mapping page for live prices.")
+        st.error(f"Not live: {len(stale)} holding(s) are valued at statement prices — "
+                 f"{', '.join(stale['symbol'].astype(str))}. Use **Auto-map tickers** on the Mapping page.")
+    else:
+        n_model = int((vp.price_source == "model").sum())
+        st.success("All holdings marked to market"
+                   + (f" ({n_model} option(s) by Black-Scholes where Yahoo had no bid/ask)." if n_model else "."))
     stale_live = vp[vp["stale"]]
     if len(stale_live):
         st.warning(f"{len(stale_live)} live price(s) are more than a few business days old — check the ticker "
@@ -101,7 +116,7 @@ if not vp.empty:
     st.markdown("#### Positions")
     banks = st.multiselect("Banks", sorted(vp.bank.unique()), default=sorted(vp.bank.unique()))
     show = vp[vp.bank.isin(banks)].sort_values("value", ascending=False)
-    st.dataframe(_r(show)[["bank", "symbol", "description", "ticker", "price_source", "price_as_of", "stale",
+    st.dataframe(_r(show)[["bank", "symbol", "description", "ticker", "price_source", "pricing", "price_as_of", "stale",
                        "quantity", "currency", "price", "value", "day_change", "mtd_change", "cost", "unrealised", "cost_overridden", "as_of"]],
                  hide_index=True, width="stretch", column_config={
                      c: st.column_config.NumberColumn(format="localized")

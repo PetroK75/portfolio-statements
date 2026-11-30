@@ -44,9 +44,22 @@ def fx_points(ccy: str, rep: str, closes: pd.DataFrame):
 STALE_BUSINESS_DAYS = 3   # a live price older than this many business days is flagged
 
 
+def fx_on(ccy: str, rep: str, closes: pd.DataFrame, when: pd.Timestamp) -> float:
+    """FX rate (ccy -> rep) on or before `when`."""
+    if not ccy or ccy.upper() == rep:
+        return 1.0
+    t = fx_ticker(ccy.upper(), rep)
+    if t not in closes.columns:
+        return np.nan
+    s = closes[t].dropna()
+    s = s[s.index <= when]
+    return float(s.iloc[-1]) if not s.empty else np.nan
+
+
 def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, rep: str,
                     closes: pd.DataFrame, quote_ccy: Dict[str, str],
-                    today: Optional[pd.Timestamp] = None) -> pd.DataFrame:
+                    today: Optional[pd.Timestamp] = None,
+                    option_marks: Optional[Dict[str, dict]] = None) -> pd.DataFrame:
     if pos.empty:
         return pos
     today_ts = pd.Timestamp(today or pd.Timestamp.today()).normalize()
@@ -70,8 +83,26 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
         has_qty = pd.notna(r.quantity) and r.quantity != 0
         mv = r.market_value if pd.notna(r.market_value) else np.nan
         src, ccy, units, shown_price, price_date = "statement", r.currency, None, None, None
+        note = ""
+        om = (option_marks or {}).get(r.instrument_key)
+        if om and has_qty:
+            # option: Yahoo mid when quoted, else Black-Scholes (see core/options.py)
+            units, ccy = r.quantity * mult, r.currency
+            p_last = om["price"]
+            p_prev = om["prev"] if om.get("prev") is not None else p_last
+            same_month = pd.Timestamp(r.as_of).to_period("M") == today_ts.to_period("M")
+            stmt_px = (mv / units) if pd.notna(mv) and units else np.nan
+            p_m = stmt_px if same_month else np.nan          # MTD only known from a statement this month
+            src = "live" if om["basis"] == "mid" else "model"
+            price_date = pd.Timestamp(om["as_of"])
+            shown_price = p_last
+            i = om.get("inputs", {})
+            note = (f"{om['basis']}" + (f" · spot {i['spot']:,.2f}" if i.get("spot") else "")
+                    + (f" · vol {i['vol']:.1%} ({i.get('vol_source')})" if i.get("vol") else "")
+                    + (f" · r {i['rate']:.2%}" if i.get("rate") is not None else "")
+                    + (f" · T {i['T_years']:.2f}y" if i.get("T_years") is not None else ""))
 
-        if t and t in closes.columns and closes[t].notna().any():
+        if src == "statement" and t and t in closes.columns and closes[t].notna().any():
             qc = quote_ccy.get(t) or r.currency
             d = float(div.get(r.instrument_key) or 1.0)
             if qc == "GBp":           # London pence quotes → GBP
@@ -103,6 +134,8 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
             p_last = p_prev = p_m = p
 
         f_last, f_prev, f_m = fx_points(ccy, rep, closes)
+        if om and has_qty and pd.notna(p_m):
+            f_m = fx_on(ccy, rep, closes, pd.Timestamp(r.as_of))   # MTD base is the statement date
         v_now = units * p_last * f_last
         v_prev = units * p_prev * f_prev
         v_m = units * p_m * f_m
@@ -118,13 +151,14 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
             asset_class=r.asset_class,
             ticker=t, price_source=src, currency=ccy, quantity=r.quantity,
             price=shown_price, value=v_now, day_change=v_now - v_prev,
-            day_pct=(p_last / p_prev - 1) if src == "live" and p_prev else np.nan,
+            day_pct=(p_last / p_prev - 1) if src in ("live", "model") and p_prev else np.nan,
             mtd_change=v_now - v_m, cost=cost,
             unrealised=v_now - cost if pd.notna(cost) else np.nan,
             cost_overridden=(r.account_id, r.instrument_key) in cost_ovr or (None, r.instrument_key) in cost_ovr,
             as_of=r.as_of,
-            price_as_of=(price_date if src == "live" else pd.Timestamp(r.as_of)).date(),
+            price_as_of=(price_date if src in ("live", "model") else pd.Timestamp(r.as_of)).date(),
             stale=bool(src == "live" and np.busday_count(price_date.date(), today_ts.date()) > STALE_BUSINESS_DAYS),
+            pricing=note or ("Yahoo close" if src == "live" else "statement value"),
         ))
     return pd.DataFrame(rows)
 

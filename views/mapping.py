@@ -18,6 +18,20 @@ nts = db.read_table(eng, db.notes)
 
 # ---------------------------------------------------------------- tickers
 st.markdown("#### Yahoo tickers")
+from core import automap  # noqa: E402
+ca, cb = st.columns([1, 3])
+with ca:
+    redo = st.checkbox("Re-check already mapped", value=False,
+                       help="Also look up holdings that already have a ticker (e.g. to fix wrong ones).")
+if st.button("Auto-map tickers", type="primary"):
+    with st.spinner("Looking up tickers on Yahoo (symbols, ISINs and option contracts only)…"):
+        results = automap.plan(pos, tmap, automap.default_lookups(), only_missing=not redo)
+        n = automap.apply(eng, results, prices.names)
+    st.cache_data.clear()
+    st.session_state["automap_results"] = results
+    st.success(f"Mapped {n} of {len(results)} holding(s).")
+if st.session_state.get("automap_results"):
+    st.dataframe(pd.DataFrame(st.session_state["automap_results"]), hide_index=True, width="stretch")
 st.caption("e.g. EXIC.DE, SLXX.L. London lines quoted in pence are converted automatically. "
            "Unmapped positions are valued at their statement price.")
 if pos.empty:

@@ -93,6 +93,17 @@ else:
             )
             st.session_state.pop("parsed", None)
             st.cache_data.clear()
+            # find Yahoo tickers for any new holdings so they're priced live straight away
+            from core import automap, prices
+            with st.spinner("Finding Yahoo tickers for new holdings…"):
+                results = automap.plan(db.current_positions(engine()), db.read_table(engine(), db.ticker_map),
+                                       automap.default_lookups())
+                n = automap.apply(engine(), results, prices.names)
+            missing = [r for r in results if not r["ticker"]]
+            if results:
+                st.info(f"Auto-mapped {n} of {len(results)} new holding(s) to Yahoo tickers."
+                        + (f" Not found: {', '.join(str(r['symbol']) for r in missing)} — set them on the Mapping page."
+                           if missing else ""))
 
 st.divider()
 st.markdown("#### Find duplicate transactions")
