@@ -121,6 +121,10 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
     xout = tx[(tx["tx_type"] == "transfer_out") & tx["instrument_key"].notna()]
     unpaired_out = xout.drop(index=[i for i in paired_out if i in xout.index])
     unpaired_out = unpaired_out[~unpaired_out["instrument_key"].map(lambda k: str(k).startswith("Saxo:OPTION"))]
+    # tiny crypto withdrawals (< 0.01 units) are staking/network dust adjustments, not transfers
+    dust = unpaired_out["description"].astype(str).str.startswith("Crypto Withdrawal") & \
+        (unpaired_out["quantity"].abs() < 0.01)
+    unpaired_out = unpaired_out[~dust]
     if len(unpaired_out):
         rep.notes.append(f"{len(unpaired_out)} transfer(s) out with no matching transfer in — shares that left "
                          "the accounts in the app (not treated as a sale).")

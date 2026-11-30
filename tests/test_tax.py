@@ -344,3 +344,13 @@ def test_buckets_pivot():
     assert pv.loc[("Capital gains", "Shares – gains"), "2024/25"] == pytest.approx(115)
     assert pv.loc[("Income", "Dividends (gross)"), "2024/25"] == pytest.approx(7.5)
     assert pv.loc[("Capital gains", "Net chargeable gain (before annual exempt amount)"), "2024/25"] == pytest.approx(115)
+
+
+def test_crypto_dust_withdrawals_not_flagged():
+    tx = _tx([
+        (1, "2022-07-19", "transfer_out", "CRYPTO:DOT", -0.003009, 0, "USD", "DOT", "Crypto Withdrawal: 0.003009 DOT"),
+        (1, "2023-01-16", "transfer_out", "CRYPTO:SOL", -2.5, 0, "USD", "SOL", "Crypto Withdrawal: 2.5 SOL"),
+    ])
+    rep = build(tx, pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), RATES)
+    note = [n for n in rep.notes if "no matching transfer in" in n]
+    assert len(note) == 1 and note[0].startswith("1 transfer")
