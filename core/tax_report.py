@@ -9,7 +9,7 @@ from typing import Dict, List
 import pandas as pd
 
 from core.automap import option_parts
-from core.tax import (Disposal, Trade, gbp_rate, losses_carried_forward, match_security, summarise,
+from core.tax import (Disposal, Trade, YearSummary, gbp_rate, losses_carried_forward, match_security, summarise,
                       tax_year, to_gbp)
 
 INCOME_TYPES = {"dividend": "Dividends", "withholding_tax": "Foreign tax withheld", "interest": "Interest"}
@@ -26,6 +26,9 @@ class TaxReport:
     transfers_needing_cost: List[str] = field(default_factory=list)
     pool_history: Dict[str, List[dict]] = field(default_factory=dict)   # security -> S104 events
     losses: Dict[str, dict] = field(default_factory=dict)               # tax year -> carry-forward working
+    options: pd.DataFrame = field(default_factory=pd.DataFrame)         # every option cash flow
+    option_years: Dict[str, dict] = field(default_factory=dict)         # tax year -> gains/losses/net
+    totals: dict = field(default_factory=dict)                          # tax year -> shares + options YearSummary
 
 
 def _d(x) -> date:
@@ -66,8 +69,24 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
         rep.notes.append(f"{len(unlinked)} share trade(s) couldn't be linked to a security and are left out of "
                          "gains — tell Claude which securities are affected.")
     trades = trades.drop(unlinked.index)
-    if len(options):
-        rep.notes.append(f"{len(options)} option trade(s) are not included yet (options have their own rules).")
+    # options: every cash flow is a gain (money in) or loss (money out) in the tax year it happens
+    orows = []
+    for r in options.itertuples():
+        if not r.amount or abs(r.amount) < 0.005:
+            continue                                   # e.g. expiry with no cash: no effect
+        d = _d(r.trade_date)
+        v = gbp(r.amount, r.currency, d)
+        orows.append({"tax_year": tax_year(d), "date": d,
+                      "contract": (r.symbol if isinstance(getattr(r, "symbol", None), str) else "") or "Option",
+                      "description": str(getattr(r, "description", "") or "")[:90],
+                      "currency": r.currency, "amount (ccy)": r.amount, "rate GBP/ccy": gbp_rate(r.currency, d, rates),
+                      "gbp": v, "gain/loss": "gain" if r.amount > 0 else "loss"})
+    rep.options = pd.DataFrame(orows, columns=["tax_year", "date", "contract", "description", "currency",
+                                               "amount (ccy)", "rate GBP/ccy", "gbp", "gain/loss"])
+    for yr, g in rep.options.groupby("tax_year"):
+        gains = float(g.loc[g["gbp"] > 0, "gbp"].sum())
+        losses = float(g.loc[g["gbp"] < 0, "gbp"].sum())
+        rep.option_years[yr] = {"flows": len(g), "gains": gains, "losses": losses, "net": gains + losses}
 
     acq: Dict[str, List[Trade]] = defaultdict(list)
     disp: Dict[str, List[Trade]] = defaultdict(list)
@@ -131,7 +150,13 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
                                  "known acquisition — cost missing (add an opening lot).")
     rep.disposals.sort(key=lambda d: (d.date, d.security))
     rep.years = summarise(rep.disposals)
-    rep.losses = losses_carried_forward(rep.years)
+    for yr in sorted(set(rep.years) | set(rep.option_years)):
+        sh, op = rep.years.get(yr), rep.option_years.get(yr, {})
+        rep.totals[yr] = YearSummary(yr, disposals=(sh.disposals if sh else 0) + op.get("flows", 0),
+                                     proceeds=sh.proceeds if sh else 0.0, cost=sh.cost if sh else 0.0,
+                                     gains=(sh.gains if sh else 0.0) + op.get("gains", 0.0),
+                                     losses=(sh.losses if sh else 0.0) + op.get("losses", 0.0))
+    rep.losses = losses_carried_forward(rep.totals)
 
     # ---- income
     inc = tx[tx["tx_type"].isin(INCOME_TYPES)]
@@ -236,16 +261,24 @@ def workbook(rep: TaxReport, year: str) -> bytes:
     import io
     buf = io.BytesIO()
     y = rep.years.get(year)
+    o = rep.option_years.get(year, {})
+    t = rep.totals.get(year)
     lc = rep.losses.get(year, {})
     summary = pd.DataFrame([
-        ("Tax year", year), ("Disposals", y.disposals if y else 0), ("Proceeds £", round(y.proceeds, 2) if y else 0),
-        ("Allowable costs £", round(y.cost, 2) if y else 0), ("Gains £", round(y.gains, 2) if y else 0),
-        ("Losses £", round(y.losses, 2) if y else 0), ("Net gain/loss £", round(y.net, 2) if y else 0),
+        ("Tax year", year),
+        ("Shares: disposals", y.disposals if y else 0), ("Shares: proceeds £", round(y.proceeds, 2) if y else 0),
+        ("Shares: allowable costs £", round(y.cost, 2) if y else 0), ("Shares: gains £", round(y.gains, 2) if y else 0),
+        ("Shares: losses £", round(y.losses, 2) if y else 0), ("Shares: net £", round(y.net, 2) if y else 0),
+        ("Options: cash flows", o.get("flows", 0)), ("Options: gains £", round(o.get("gains", 0), 2)),
+        ("Options: losses £", round(o.get("losses", 0), 2)), ("Options: net £", round(o.get("net", 0), 2)),
+        ("Total gains £", round(t.gains, 2) if t else 0), ("Total losses £", round(t.losses, 2) if t else 0),
+        ("Total net gain/loss £", round(t.net, 2) if t else 0),
         ("Losses brought forward £", round(lc.get("losses_bf", 0), 2)),
         ("Losses used £", round(lc.get("used", 0), 2)),
         ("Net gain after losses £", round(lc.get("net_after_losses", 0), 2)),
         ("Losses carried forward £", round(lc.get("losses_cf", 0), 2)),
-        ("Note", "Working figures, not tax advice. Before the annual exempt amount."),
+        ("Note", "Working figures, not tax advice. Before the annual exempt amount. Options: every cash flow "
+                 "treated as a gain (in) or loss (out) in the tax year it occurs, as instructed."),
     ], columns=["item", "value"])
     inc = rep.income[rep.income["tax_year"] == year].drop(columns=["tax_year"])
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
@@ -261,6 +294,8 @@ def workbook(rep: TaxReport, year: str) -> bytes:
                 t.insert(0, "security", rep.names.get(sec, sec))
                 pools.append(t)
         (pd.concat(pools) if pools else pd.DataFrame()).to_excel(xw, sheet_name="S104 pools", index=False)
+        rep.options[rep.options["tax_year"] == year].drop(columns=["tax_year"]).to_excel(
+            xw, sheet_name="Options", index=False)
         inc.to_excel(xw, sheet_name="Income", index=False)
         (inc.groupby("kind", as_index=False)["gbp"].sum() if not inc.empty else pd.DataFrame()).to_excel(
             xw, sheet_name="Income summary", index=False)

@@ -226,5 +226,28 @@ def test_losses_carried_forward():
 def test_workbook_has_all_sheets():
     import io, openpyxl
     wb = openpyxl.load_workbook(io.BytesIO(workbook(_rep(), "2024/25")))
-    assert wb.sheetnames == ["Summary", "Disposals", "Proceeds", "Cost matching", "S104 pools", "Income", "Income summary"]
+    assert wb.sheetnames == ["Summary", "Disposals", "Proceeds", "Cost matching", "S104 pools", "Options", "Income",
+                             "Income summary"]
     assert wb["Disposals"].max_row == 2 and wb["Cost matching"].max_row == 3
+
+
+
+def test_option_cash_flows_are_gains_and_losses():
+    rates = {"USD": pd.Series([0.8], index=pd.to_datetime(["2020-01-01"]))}
+    tx = _tx([
+        (1, "2024-05-01", "sell", "Saxo:OPTION", -2, 800, "USD", "Option SPX 5000P", "premium received"),   # +£640
+        (1, "2024-06-01", "buy", "Saxo:OPTION", 2, -300, "USD", "Option SPX 5000P", "bought back"),          # -£240
+        (1, "2024-06-21", "buy", "Saxo:OPTION", 1, 0, "USD", "Option SPX 4800P", "expired"),                 # no cash
+        (1, "2025-05-01", "buy", "Saxo:OPTION", 1, -100, "USD", "Option SPX 6000C", "bought"),               # -£80
+        (1, "2024-07-01", "buy", "US0000000001", 10, -1000, "USD", "AAA", ""),
+        (1, "2024-08-01", "sell", "US0000000001", -10, 1500, "USD", "AAA", ""),                              # +£400
+    ])
+    rep = build(tx, pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), rates)
+    assert len(rep.options) == 3                                   # zero-cash expiry left out
+    o = rep.option_years["2024/25"]
+    assert o["gains"] == pytest.approx(640) and o["losses"] == pytest.approx(-240) and o["net"] == pytest.approx(400)
+    t = rep.totals["2024/25"]
+    assert t.gains == pytest.approx(1040) and t.losses == pytest.approx(-240) and t.net == pytest.approx(800)
+    assert rep.option_years["2025/26"]["net"] == pytest.approx(-80)
+    assert rep.losses["2025/26"]["losses_cf"] == pytest.approx(80)  # option loss carried forward
+    assert not any("option" in n.lower() for n in rep.notes)

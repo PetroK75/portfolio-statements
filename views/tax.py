@@ -85,7 +85,7 @@ rep = build(tx, pos, lots, wrappers, rates)
 for n in rep.notes:
     st.warning(n)
 
-years = sorted(set(rep.years) | set(rep.income["tax_year"].dropna()), reverse=True)
+years = sorted(set(rep.years) | set(rep.option_years) | set(rep.income["tax_year"].dropna()), reverse=True)
 if not years:
     st.info("Nothing taxable found yet.")
     st.stop()
@@ -94,13 +94,19 @@ year = st.selectbox("Tax year", years)
 # ------------------------------------------------------------------ summary
 st.markdown(f"#### Capital gains and losses {year}")
 y = rep.years.get(year)
+o = rep.option_years.get(year, {})
+t = rep.totals.get(year)
 lc = rep.losses.get(year, {})
-c1, c2, c3, c4, c5 = st.columns(5)
-c1.metric("Disposals", y.disposals if y else 0)
-c2.metric("Proceeds £", f"{y.proceeds:,.0f}" if y else "0")
-c3.metric("Gains £", f"{y.gains:,.0f}" if y else "0")
-c4.metric("Losses £", f"{y.losses:,.0f}" if y else "0")
-c5.metric("Net £", f"{y.net:,.0f}" if y else "0")
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Total gains £", f"{t.gains:,.0f}" if t else "0")
+c2.metric("Total losses £", f"{t.losses:,.0f}" if t else "0")
+c3.metric("Total net £", f"{t.net:,.0f}" if t else "0")
+c4.metric("Share disposals", y.disposals if y else 0)
+e1, e2, e3, e4 = st.columns(4)
+e1.metric("Shares: net £", f"{y.net:,.0f}" if y else "0")
+e2.metric("Options: gains £", f"{o.get('gains', 0):,.0f}")
+e3.metric("Options: losses £", f"{o.get('losses', 0):,.0f}")
+e4.metric("Options: net £", f"{o.get('net', 0):,.0f}")
 d1, d2, d3 = st.columns(3)
 d1.metric("Losses brought forward £", f"{lc.get('losses_bf', 0):,.0f}")
 d2.metric("Net gain after losses £", f"{lc.get('net_after_losses', 0):,.0f}")
@@ -134,6 +140,21 @@ else:
     sold = sorted({d.security for d in rep.disposals if d.tax_year == year}, key=lambda k: str(rep.names.get(k, k)))
     pick = st.selectbox("Security", sold, format_func=lambda k: str(rep.names.get(k, k)))
     st.dataframe(pool_table(rep, pick, year_end(year)), hide_index=True, width="stretch", column_config={**money, **rate})
+
+# ------------------------------------------------------------------ options
+st.markdown(f"##### Options {year}")
+st.caption("Every option cash flow is treated as a gain (money in, e.g. premium received) or a loss (money out, "
+           "e.g. premium paid, commissions, fees, cash settlement paid) in the tax year it occurs — as you chose. "
+           "Expiries with no cash have no effect. Confirm this treatment with your adviser.")
+ot = rep.options[rep.options["tax_year"] == year].drop(columns=["tax_year"]).sort_values("date") \
+    if not rep.options.empty else pd.DataFrame()
+if ot.empty:
+    st.caption("No option cash flows in this tax year.")
+else:
+    st.dataframe(ot, hide_index=True, width="stretch",
+                 column_config={"amount (ccy)": st.column_config.NumberColumn(format="%.2f"),
+                                "gbp": st.column_config.NumberColumn("£", format="%.2f"),
+                                "rate GBP/ccy": st.column_config.NumberColumn(format="%.6f")})
 
 # ------------------------------------------------------------------ income
 st.markdown(f"#### Income {year}")

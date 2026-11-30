@@ -42,6 +42,7 @@ CLOSED_RE = re.compile(
     rf"(?P<pre>.*?)(?P<cid>\d{{8,}})\s+(?P<ctype>[A-Za-z]+)\s+(?P<od>{DATE_RE})\s+(?P<cd>{DATE_RE})\s+"
     rf"(?P<qty>{NUM_RE})\s+(?P<op>{NUM_RE})\s+(?P<cp>{NUM_RE})\s+(?P<ob>{NUM_RE})\s+(?P<cb>{NUM_RE})\s+"
     rf"(?P<pl>{NUM_RE})\s*$")
+CURRENCIES = {"USD", "EUR", "GBP", "CHF", "CAD", "SEK", "DKK", "NOK", "JPY", "HKD", "AUD", "SGD"}
 OPTION_HINT = re.compile(r"[A-Z]{2,}\w*\d{6,8}[CP]\b|\bOption\b|S&P\s?500")
 TOTAL_RE = re.compile(rf"^Total(?:\s+-)+\s+(?P<pl>{NUM_RE})\s+(?P<mv>{NUM_RE})\s*$")
 
@@ -296,19 +297,31 @@ def parse_pages(pages: List[List[Word]], file_name: str = "") -> ParsedStatement
                     mult_t, scale_t = _unit_factors(qty, price, conv_t, gross)
                     price = price / scale_t
                 desc = " ".join(x for x in (product, cells.get("Instrument", ""), label.strip()) if x).strip()
+                opt_code = ""
+                # option rows have no product name (Saxo shows the currency there instead)
+                opt_row = bool(trade_id) and (not product or product in CURRENCIES
+                                              or "Option" in label or bool(OPTION_HINT.search(label)))
+                if opt_row:
+                    # option rows: the contract is on the line below (e.g. "Option SPXW...P USD")
+                    for l2 in body[j + 1:j + 2]:
+                        t2 = _text(l2)
+                        if t2.startswith("Option") or OPTION_HINT.search(t2):
+                            opt_code = re.sub(r"\s+[\d.,]*[A-Z]{3}$", "", t2).replace("Option", "").strip()
+                    if opt_code:
+                        desc = f"Option {opt_code} — {label.strip()}"
                 if trade_id and kind != "fx":
                     trade_meta.append({"i": len(txs), "sub": sub, "tid": trade_id, "oc": oc, "date": td,
                                        "iccy": (cells.get("InstrumentCcy") or sub_ccy).upper(),
                                        "qty": qty or 0.0, "price_raw": _num(cells.get("Price")),
                                        "first": (cells.get("Instrument") or "").split(" ")[0],
-                                       "is_option": not product or "Option" in label or bool(OPTION_HINT.search(label))})
+                                       "is_option": opt_row})
                 txs.append((sub, Transaction(
                     trade_date=td, settle_date=_date(cells.get("ValueDate", "") or ""), tx_type=kind,
                     currency=sub_ccy, amount=amount, fees=costs,
                     quantity=qty if trade_id else None, price=price,
                     realized_pnl=_num(cells.get("RealizedP/L")),
                     description=(f"[{trade_id}] " if trade_id else "") + desc[:200],
-                    symbol=cells.get("Instrument") or None, external_id=trade_id,
+                    symbol=(f"Option {opt_code}" if opt_code else cells.get("Instrument")) or None, external_id=trade_id,
                 ), trade_id))
 
     # ---- combine lots into positions per instrument
@@ -595,7 +608,8 @@ def _link_trades(lots: List[dict], closed: List[dict], trade_meta: List[dict], t
     for tm in trade_meta:
         if tm["is_option"]:
             t_opt = txs[tm["i"]][1]
-            t_opt.instrument_key = "Saxo:OPTION"     # options: own tax rules, reported separately
+            t_opt.instrument_key = "Saxo:OPTION"     # options: reported separately (cash flows = gains/losses)
+            t_opt.symbol = t_opt.symbol or "Option"
             if t_opt.tx_type == "transfer_in":       # zero-amount option bookings (e.g. expiry) aren't transfers
                 t_opt.tx_type = "buy"
             continue
