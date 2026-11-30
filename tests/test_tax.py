@@ -135,7 +135,7 @@ def test_report_gains_income_and_exclusions():
     assert rep.years["2024/25"].net == pytest.approx(400)
     inc = rep.income.groupby("kind")["gbp"].sum()
     assert inc["Dividends"] == pytest.approx(40) and inc["Foreign tax withheld"] == pytest.approx(-6)
-    assert any("ISA" in n for n in rep.notes) and any("aren't linked" in n for n in rep.notes)
+    assert any("ISA" in n for n in rep.notes) and any("couldn't be linked" in n for n in rep.notes)
 
 
 def test_report_opening_lot_quantity_inferred():

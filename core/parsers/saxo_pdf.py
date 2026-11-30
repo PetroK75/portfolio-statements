@@ -242,7 +242,7 @@ def parse_pages(pages: List[List[Word]], file_name: str = "") -> ParsedStatement
                           if x and not _is_furniture(x) and not CLOSED_RE.match(x) and not x.startswith("Total")]
                 raw_name = " ".join([around[0]] if around and i and all_text[i - 1] == around[0] else []) \
                     + " " + m.group("pre") + " " + " ".join(a for a in around if a != (all_text[i - 1] if i else None))
-                closed.append({"sub": sub, "cid": m.group("cid"), "type": m.group("ctype"),
+                closed.append({"sub": sub, "ccy": sub_ccy, "cid": m.group("cid"), "type": m.group("ctype"),
                                "od": _date(m.group("od")), "cd": _date(m.group("cd")),
                                "qty": abs(_num(m.group("qty")) or 0.0), "op_raw": _num(m.group("op")),
                                "name": clean_description(raw_name.strip()),
@@ -277,7 +277,9 @@ def parse_pages(pages: List[List[Word]], file_name: str = "") -> ParsedStatement
                         for w in l2 if 212 <= w.xc < 440 and abs(l2[0].top - line[0].top) < 14
                         and not re.fullmatch(DATE_RE, l2[0].text)]
                 label = " ".join([cells.get("Type", "")] + near)
-                if trade_id and oc in ("OPEN", "CLOSE"):
+                if trade_id and product.lower().startswith("fx"):
+                    kind = "fx"                   # currency conversion (Saxo FXSpot), not a security trade
+                elif trade_id and oc in ("OPEN", "CLOSE"):
                     kind = "buy" if (qty or 0) > 0 else "sell"
                     if kind == "buy" and abs(amount) < 0.005:
                         kind = "transfer_in"      # Saxo books a transfer-in as a purchase with no money moving
@@ -294,8 +296,9 @@ def parse_pages(pages: List[List[Word]], file_name: str = "") -> ParsedStatement
                     mult_t, scale_t = _unit_factors(qty, price, conv_t, gross)
                     price = price / scale_t
                 desc = " ".join(x for x in (product, cells.get("Instrument", ""), label.strip()) if x).strip()
-                if trade_id:
+                if trade_id and kind != "fx":
                     trade_meta.append({"i": len(txs), "sub": sub, "tid": trade_id, "oc": oc, "date": td,
+                                       "iccy": (cells.get("InstrumentCcy") or sub_ccy).upper(),
                                        "qty": qty or 0.0, "price_raw": _num(cells.get("Price")),
                                        "first": (cells.get("Instrument") or "").split(" ")[0],
                                        "is_option": not product or "Option" in label or bool(OPTION_HINT.search(label))})
@@ -351,7 +354,7 @@ def parse_pages(pages: List[List[Word]], file_name: str = "") -> ParsedStatement
     # reconciliation: per security, purchases + transfers in - sales = held now (0 if sold out)
     net = defaultdict(float)
     for sub, t, tid in txs:
-        if t.instrument_key and t.tx_type in ("buy", "sell", "transfer_in"):
+        if t.instrument_key and t.instrument_key != "Saxo:OPTION" and t.tx_type in ("buy", "sell", "transfer_in"):
             net[t.instrument_key] += t.quantity or 0.0
     for x in link["transfers"]:
         net[x.instrument_key] += x.quantity or 0.0
@@ -583,7 +586,7 @@ def _link_trades(lots: List[dict], closed: List[dict], trade_meta: List[dict], t
             key = within[0] if len(within) == 1 else None
         key = key or closed_key(c)
         cid_key.setdefault(c["cid"], key)
-        sec = secs.setdefault(key, {"names": set(), "od": None, "ccy": None, "label": c["name"]})
+        sec = secs.setdefault(key, {"names": set(), "od": None, "ccy": c.get("ccy"), "label": c["name"]})
         sec["names"].add(nm)
         sec["od"] = min(filter(None, [sec["od"], c["od"]]), default=None)
 
@@ -591,6 +594,10 @@ def _link_trades(lots: List[dict], closed: List[dict], trade_meta: List[dict], t
     pending = []                                    # (meta, txn, candidate keys) for overlapping names
     for tm in trade_meta:
         if tm["is_option"]:
+            t_opt = txs[tm["i"]][1]
+            t_opt.instrument_key = "Saxo:OPTION"     # options: own tax rules, reported separately
+            if t_opt.tx_type == "transfer_in":       # zero-amount option bookings (e.g. expiry) aren't transfers
+                t_opt.tx_type = "buy"
             continue
         sub, t, tid = txs[tm["i"]]
         key = None
@@ -598,15 +605,20 @@ def _link_trades(lots: List[dict], closed: List[dict], trade_meta: List[dict], t
             key = cid_key.get(tm["tid"])
         if key is None:
             f = _norm(tm["first"])
+            def same_ccy(keys):
+                """Similar names (e.g. EUR and USD versions of a fund): prefer the trade's currency."""
+                k2 = [k for k in keys if (secs[k].get("ccy") or "").upper() == tm.get("iccy")]
+                return k2 if k2 else keys
             scored = sorted(((max((_lcp(f, n) for n in v["names"]), default=0), k) for k, v in secs.items()), reverse=True)
             if scored and scored[0][0] >= min(6, len(f)) and f:
-                if len(scored) > 1 and scored[1][0] == scored[0][0]:
-                    ambiguous += 1
+                top = same_ccy([k for sc, k in scored if sc == scored[0][0]])
+                if len(top) == 1:
+                    key = top[0]
                 else:
-                    key = scored[0][1]
+                    ambiguous += 1
             if key is None and len(f) >= 8:
                 # the trade's text can sit inside the name (e.g. the name starts with a brand word)
-                inside = sorted({k for k, v in secs.items() if any(f in n for n in v["names"])})
+                inside = same_ccy(sorted({k for k, v in secs.items() if any(f in n for n in v["names"])}))
                 if len(inside) == 1:
                     key = inside[0]
                 elif len(inside) > 1:

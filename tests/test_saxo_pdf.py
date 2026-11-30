@@ -141,3 +141,9 @@ def test_zero_cost_purchase_is_a_transfer_in():
     st = saxo_pdf.parse_pages(pages)
     xf = [t for t in st.transactions if t.tx_type == "transfer_in" and t.instrument_key == "DE0005933931"]
     assert len(xf) == 1 and xf[0].quantity == 100 and xf[0].external_id == "5550001111"
+
+
+def test_option_trades_marked_not_unlinked(st):
+    opt = [t for t in st.transactions if t.instrument_key == "Saxo:OPTION"]
+    assert len(opt) == 1 and opt[0].tx_type == "sell"
+    assert not any("couldn't be linked" in w for w in st.warnings)

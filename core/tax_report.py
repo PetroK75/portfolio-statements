@@ -57,15 +57,17 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
 
     # ---- trades per security
     trades = tx[tx["tx_type"].isin(["buy", "sell"])]
+    is_opt = trades["instrument_key"].map(lambda k: isinstance(k, str) and (k.startswith("Saxo:OPTION")
+                                                                           or option_parts(k) is not None))
+    options = trades[is_opt]
+    trades = trades[~is_opt]
     unlinked = trades[trades["instrument_key"].isna() | trades["quantity"].isna()]
     if len(unlinked):
-        rep.notes.append(f"{len(unlinked)} trade(s) aren't linked to a security yet (e.g. from the Saxo PDF) and "
-                         "are left out of gains — add the Saxo trades export to link them.")
+        rep.notes.append(f"{len(unlinked)} share trade(s) couldn't be linked to a security and are left out of "
+                         "gains — tell Claude which securities are affected.")
     trades = trades.drop(unlinked.index)
-    options = trades[trades["instrument_key"].map(lambda k: option_parts(k) is not None)]
     if len(options):
         rep.notes.append(f"{len(options)} option trade(s) are not included yet (options have their own rules).")
-    trades = trades.drop(options.index)
 
     acq: Dict[str, List[Trade]] = defaultdict(list)
     disp: Dict[str, List[Trade]] = defaultdict(list)
