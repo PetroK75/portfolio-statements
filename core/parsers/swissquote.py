@@ -1,0 +1,208 @@
+"""Swissquote — transactions export (CSV, ';'-separated).
+
+Columns: Date (dd-mm-yyyy HH:MM:SS); Order #; Transaction; Symbol; Name; ISIN;
+Quantity; Unit price; Costs; Accrued Interest; Net Amount; Balance; Currency.
+
+- Cash movements carry a Net Amount and the running Balance of that currency;
+  non-cash events (corporate actions, splits, spin-offs, transfers, crypto
+  deposits...) show '-' for both.
+- Quantities are unsigned for buys/sells (the type gives the direction) and
+  signed for corporate actions (e.g. a split removes old and adds new shares).
+- The export has no holdings valuation: holdings are rebuilt from quantities and
+  valued at live prices (statement value = last trade price until a ticker is mapped).
+- Payments in/out (Payment, Credit, Debit, Paying Services) have no counterparty:
+  label them on the Payments page.
+"""
+from __future__ import annotations
+
+import csv
+import io
+from collections import defaultdict
+from datetime import date, datetime
+from typing import Dict, List, Optional
+
+from core.models import CashBalance, Check, ParsedStatement, Position, Transaction, instrument_key
+
+BANK = "SQ"
+NAME = "swissquote_transactions_csv"
+HEADER = ["Date", "Order #", "Transaction", "Symbol", "Name", "ISIN", "Quantity", "Unit price", "Costs",
+          "Accrued Interest", "Net Amount", "Balance", "Currency"]
+
+CASH_IN = {"Payment", "Credit", "Reversal (Paying Services)"}
+CASH_OUT = {"Debit", "Paying Services", "Paying Services (Reversed)"}
+SIMPLE = {
+    "Dividend": "dividend", "Capital Gain": "dividend",
+    "Interest on deposits": "interest", "Interest on debits": "interest",
+    "Custody Fees": "fee", "Exchange fees rectif.": "fee",
+    "Forex credit": "fx", "Forex debit": "fx", "Fx credit comp.": "fx", "Fx debit comp.": "fx",
+}
+# non-cash events that change quantities (sign as given in the file unless noted)
+QTY_EVENTS = {"Securities transfer -  In": +1, "Crypto Deposit": +1, "Crypto Withdrawal": -1, "Stock dividend": +1,
+              "Spin off": 0, "Split": 0, "Exchange of securities": 0, "Corporate Action": 0,
+              "Reversal (Corporate Action)": 0, "Rights Distribution": +1, "Worthless Liquidation": 0}
+
+
+def _num(v: str) -> Optional[float]:
+    v = (v or "").strip().replace("'", "")
+    if v in ("", "-"):
+        return None
+    try:
+        return float(v)
+    except ValueError:
+        return None
+
+
+def _dt(v: str) -> Optional[datetime]:
+    for fmt in ("%d-%m-%Y %H:%M:%S", "%d-%m-%Y", "%d.%m.%Y %H:%M:%S", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(v.strip(), fmt)
+        except ValueError:
+            pass
+    return None
+
+
+def sniff(raw: bytes, file_name: str = "") -> bool:
+    head = raw[:400].decode("utf-8-sig", errors="replace").splitlines()[0] if raw else ""
+    return head.replace(" ", "").lower().startswith("date;order#;transaction;symbol;name;isin;quantity")
+
+
+def parse(raw: bytes, file_name: str = "") -> ParsedStatement:
+    text = raw.decode("utf-8-sig", errors="replace")
+    rows = list(csv.reader(io.StringIO(text), delimiter=";"))
+    hdr = [h.strip() for h in rows[0]]
+    ix = {h: i for i, h in enumerate(hdr)}
+    missing = [h for h in HEADER if h not in ix]
+    if missing:
+        raise ValueError(f"Missing columns: {', '.join(missing)}")
+
+    def g(r, col):
+        i = ix[col]
+        return r[i].strip() if i < len(r) else ""
+
+    recs = []
+    for n, r in enumerate(rows[1:]):
+        if not any(c.strip() for c in r):
+            continue
+        dt = _dt(g(r, "Date"))
+        if dt is None:
+            continue
+        recs.append((dt, n, r))
+    recs.sort(key=lambda x: (x[0], -x[1]))      # oldest first; file is newest first
+
+    warnings: List[str] = []
+    txs: List[Transaction] = []
+    qty: Dict[str, float] = defaultdict(float)
+    cost: Dict[str, float] = defaultdict(float)          # running average-cost (display only)
+    info: Dict[str, dict] = {}
+    last_price: Dict[str, float] = {}
+    cash_sum: Dict[str, float] = defaultdict(float)
+    last_balance: Dict[str, float] = {}
+    no_cost = set()
+
+    for dt, n, r in recs:
+        t = g(r, "Transaction")
+        ccy = g(r, "Currency").upper() or "USD"
+        isin, sym, name = g(r, "ISIN"), g(r, "Symbol"), g(r, "Name")
+        key = instrument_key(BANK, isin, sym) if (isin or sym) else None
+        if key:
+            info.setdefault(key, {"symbol": sym, "isin": isin if len(isin) == 12 else None, "name": name or sym,
+                                  "ccy": ccy})
+        q = _num(g(r, "Quantity")) or 0.0
+        price = _num(g(r, "Unit price"))
+        costs = _num(g(r, "Costs")) or 0.0
+        net = _num(g(r, "Net Amount"))
+        bal = _num(g(r, "Balance"))
+        d = dt.date()
+        order = g(r, "Order #")
+        if net is not None:
+            cash_sum[ccy] += net
+        if bal is not None:
+            last_balance[ccy] = bal
+        ext = f"{order}:{n}"         # order # + row: stable across re-exports of the same history
+
+        if t == "Buy" and key:
+            qty[key] += q
+            cost[key] += -(net or 0.0)
+            if price:
+                last_price[key] = price
+            txs.append(Transaction(d, "buy", ccy, net or 0.0, instrument_key=key, symbol=name or sym,
+                                   description=f"Buy {q:g} {sym} @ {price}", quantity=q, price=price, fees=-costs,
+                                   external_id=order or ext))
+        elif t == "Sell" and key:
+            if qty[key] > 0:
+                cost[key] -= cost[key] * min(q, qty[key]) / qty[key]
+            qty[key] -= q
+            if price:
+                last_price[key] = price
+            txs.append(Transaction(d, "sell", ccy, net or 0.0, instrument_key=key, symbol=name or sym,
+                                   description=f"Sell {q:g} {sym} @ {price}", quantity=-q, price=price, fees=-costs,
+                                   external_id=order or ext))
+        elif t in SIMPLE:
+            txs.append(Transaction(d, SIMPLE[t], ccy, net or 0.0, instrument_key=key if SIMPLE[t] == "dividend" else None,
+                                   symbol=name or sym or None, description=f"{t}" + (f": {name}" if name else ""),
+                                   external_id=ext))
+        elif t in CASH_IN or t in CASH_OUT:
+            amt = net or 0.0
+            txs.append(Transaction(d, "deposit" if amt > 0 else "withdrawal", ccy, amt,
+                                   description=f"{t} (counterparty not given — label it on the Payments page)",
+                                   external_id=ext))
+        elif t in QTY_EVENTS and key:
+            sign = QTY_EVENTS[t]
+            dq = abs(q) * sign if sign else q            # signed as given for splits/exchanges/etc.
+            if t == "Worthless Liquidation":
+                dq = -abs(q)
+            qty[key] += dq
+            if dq > 0 and t != "Split":
+                no_cost.add(key)
+            kind = {"Securities transfer -  In": "transfer_in", "Crypto Deposit": "transfer_in",
+                    "Crypto Withdrawal": "transfer_out"}.get(t, "corporate_action")
+            if t == "Worthless Liquidation":
+                kind = "sell"                            # disposal for nil proceeds
+            txs.append(Transaction(d, kind, ccy, 0.0, instrument_key=key, symbol=name or sym,
+                                   description=f"{t}: {abs(q):g} {sym}", quantity=dq, external_id=ext))
+        else:
+            if net:
+                txs.append(Transaction(d, "other", ccy, net, symbol=name or sym or None, description=t, external_id=ext))
+            warnings.append(f"Unrecognised transaction type '{t}' on {d}.")
+
+    # ---- holdings rebuilt from quantities
+    positions: List[Position] = []
+    negative = []
+    for key, q in qty.items():
+        if abs(q) < 1e-9:
+            continue
+        if q < 0:
+            negative.append(key)
+            continue
+        inf = info[key]
+        px = last_price.get(key)
+        positions.append(Position(
+            instrument_key=key, symbol=inf["symbol"] or key, description=inf["name"], asset_class="",
+            currency=inf["ccy"], quantity=q, isin=inf["isin"],
+            cost_basis=cost[key] if key not in no_cost and cost[key] > 0 else None,
+            close_price=px, market_value=(q * px) if px else None))
+    if no_cost & {p.instrument_key for p in positions}:
+        warnings.append(f"{len(no_cost & {p.instrument_key for p in positions})} holding(s) include shares received "
+                        "without a cash cost (transfer in, spin-off, stock dividend, exchange, crypto) — "
+                        "cost needs an opening lot.")
+
+    # ---- checks
+    checks: List[Check] = []
+    for ccy in sorted(set(cash_sum) | set(last_balance)):
+        checks.append(Check(f"Cash = sum of movements ({ccy})", last_balance.get(ccy), cash_sum.get(ccy, 0.0),
+                            tolerance=0.02, note="Sum of every net amount vs Swissquote's final running balance"))
+    checks.append(Check("No negative holdings after rebuilding", 0.0, float(len(negative)), tolerance=0.0,
+                        blocking=False, note="Quantities rebuilt from buys, sells and corporate actions"))
+    if negative:
+        warnings.append(f"{len(negative)} security(ies) end with a negative quantity — likely a corporate action "
+                        "the export doesn't spell out.")
+    warnings.append("Swissquote's export has no holdings valuation: holdings are valued at the last trade price "
+                    "until a Yahoo ticker is mapped (auto-mapping runs after saving).")
+
+    dmin = recs[0][0].date() if recs else None
+    dmax = recs[-1][0].date() if recs else date.today()
+    return ParsedStatement(
+        bank=BANK, account_ref="Swissquote", base_currency="CHF", period_start=dmin, period_end=dmax,
+        positions=positions, cash=[CashBalance(c, v) for c, v in sorted(last_balance.items())],
+        transactions=txs, checks=checks, warnings=warnings,
+    )

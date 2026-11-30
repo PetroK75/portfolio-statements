@@ -180,6 +180,15 @@ account_settings = Table(
     Column("wrapper", String(20), nullable=False, default="taxable"),   # taxable | ISA | SIPP | other-exempt
 )
 
+tx_labels = Table(
+    "tx_labels", metadata,
+    Column("account_id", Integer, ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True),
+    Column("fingerprint", String(32), primary_key=True),       # survives re-imports of the same statement
+    Column("label", String(255)),                              # who / what, in your words
+    Column("category", String(40)),                            # own transfer | income | spending | tax | other
+    Column("updated_at", DateTime(timezone=True), default=_now, onupdate=_now),
+)
+
 ALL_TABLES = [t.name for t in metadata.sorted_tables]
 
 
@@ -514,3 +523,28 @@ def set_wrapper(engine: Engine, account_id: int, wrapper: str) -> None:
             conn.execute(update(account_settings).where(account_settings.c.account_id == account_id).values(wrapper=wrapper))
         else:
             conn.execute(insert(account_settings).values(account_id=account_id, wrapper=wrapper))
+
+
+def payments(engine: Engine) -> pd.DataFrame:
+    """Deposits and withdrawals across all accounts, with any saved label."""
+    with engine.connect() as conn:
+        q = (select(transactions.c.id, transactions.c.account_id, transactions.c.fingerprint,
+                    transactions.c.trade_date, transactions.c.tx_type, transactions.c.currency, transactions.c.amount,
+                    transactions.c.description, accounts.c.bank, accounts.c.account_ref,
+                    tx_labels.c.label, tx_labels.c.category)
+             .join(accounts, transactions.c.account_id == accounts.c.id)
+             .outerjoin(tx_labels, and_(tx_labels.c.account_id == transactions.c.account_id,
+                                        tx_labels.c.fingerprint == transactions.c.fingerprint))
+             .where(transactions.c.tx_type.in_(["deposit", "withdrawal"]))
+             .order_by(transactions.c.trade_date.desc()))
+        return pd.read_sql(q, conn)
+
+
+def save_label(engine: Engine, account_id: int, fingerprint: str, label: Optional[str], category: Optional[str]) -> None:
+    with engine.begin() as conn:
+        w = and_(tx_labels.c.account_id == account_id, tx_labels.c.fingerprint == fingerprint)
+        if conn.execute(select(tx_labels.c.fingerprint).where(w)).first():
+            conn.execute(update(tx_labels).where(w).values(label=label, category=category, updated_at=_now()))
+        else:
+            conn.execute(insert(tx_labels).values(account_id=account_id, fingerprint=fingerprint, label=label,
+                                                  category=category))

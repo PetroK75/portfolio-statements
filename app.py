@@ -20,6 +20,7 @@ pg = st.navigation([
     st.Page("views/import_statement.py", title="Import statement", icon="📥"),
     st.Page("views/mapping.py", title="Mapping & overrides", icon="🔗"),
     st.Page("views/manual.py", title="Other holdings", icon="🏠"),
+    st.Page("views/payments.py", title="Payments", icon="💸"),
     st.Page("views/tax.py", title="Tax (UK)", icon="🧾"),
 ])
 pg.run()

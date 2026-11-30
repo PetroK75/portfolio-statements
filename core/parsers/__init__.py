@@ -5,12 +5,12 @@ from __future__ import annotations
 
 from typing import Optional
 
-from core.parsers import ibkr, saxo, saxo_pdf
+from core.parsers import ibkr, saxo, saxo_pdf, swissquote
 
-PARSERS = [ibkr, saxo, saxo_pdf]  # add hl, sq here as they're written
+PARSERS = [ibkr, saxo, saxo_pdf, swissquote]  # add hl here when written
 
 SUPPORTED = ("IBKR Activity Statement (CSV), Saxo Transaction and balance report (PDF), "
-             "Saxo Aggregated Amounts (Excel)")
+             "Saxo Aggregated Amounts (Excel), Swissquote transactions (CSV)")
 
 
 def detect(raw: bytes, file_name: str = "") -> Optional[object]:
