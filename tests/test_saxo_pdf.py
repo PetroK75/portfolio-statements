@@ -32,6 +32,7 @@ def test_option_holding(st):
     assert opt.quantity == -2 and opt.multiplier == 100
     assert opt.cost_basis == pytest.approx(-2 * 40 * 100) and opt.market_value == pytest.approx(-6000)
     assert opt.isin is None
+    assert opt.description == "SPX 18 Dec 2026 5000 Put"
 
 
 def test_cash_from_overview(st):
@@ -101,3 +102,23 @@ def test_unit_factors():
     assert saxo_pdf._unit_factors(1000, 250, 1.0, 2500) == (1.0, 100.0)     # pence
     assert saxo_pdf._unit_factors(-2, 40, 1.0, -8000) == (100.0, 1.0)       # option contract
     assert saxo_pdf._unit_factors(100, 155, 1.0, 15500) == (1.0, 1.0)
+
+
+def test_names_cleaned_and_bounded(st):
+    by = {p.instrument_key: p for p in st.positions}
+    assert by["DE0005933931"].description == "iShares Core DAX UCITS ETF"
+    assert by["DE000A1B2C34"].description == "Acme Holdings Inc."      # no tail from the ETF above
+    assert by["DE000A1B2C34"].quantity == 10
+
+
+@pytest.mark.parametrize("raw,clean", [
+    ("AcmeHoldingsInc.(ISIN:", "Acme Holdings Inc."),
+    ("Stocks currency WidgetGroupAG(ISIN:", "Widget Group AG"),
+    ("iSharesCoreEURGovt BondUCITSETF(ISIN:", "iShares Core EUR Govt Bond UCITS ETF"),
+    ("ExampleSoftwareCorp.ClassA", "Example Software Corp. Class A"),
+    ("SampleFund NASDAQ-100EurHdg", "Sample Fund NASDAQ-100 Eur Hdg"),
+    ("Demo Stock Yards Bancorp", "Demo Stock Yards Bancorp"),
+    ("FooBar-ADR(ISIN: US1234567890)", "Foo Bar-ADR"),
+])
+def test_clean_description(raw, clean):
+    assert saxo_pdf.clean_description(raw) == clean

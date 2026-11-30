@@ -196,11 +196,18 @@ def parse_pages(pages: List[List[Word]], file_name: str = "") -> ParsedStatement
                     page_totals.append((sub, page_sum, _num(tm.group("mv")) or 0.0))
                     page_sum = 0.0
             # attach ISIN + description from the lines around each row
+            hdr_i = next((n for n, t in enumerate(all_text) if "MarketValue" in t.replace(" ", "")), -1)
             for k, i in enumerate(row_idx):
-                prev_end = row_idx[k - 1] + 1 if k else 0
+                if k:
+                    # this name starts after the previous holding's ISIN line (its name may wrap below its row)
+                    prev = row_idx[k - 1]
+                    isin_line = next((n for n in range(prev + 1, i) if ISIN_RE.search(all_text[n].replace(" ", ""))), None)
+                    start = (isin_line + 1) if isin_line is not None else prev + 1
+                else:
+                    start = hdr_i + 1
                 next_start = row_idx[k + 1] if k + 1 < len(row_idx) else len(all_text)
                 after = all_text[i + 1:next_start]
-                before = all_text[prev_end:i]
+                before = all_text[start:i]
                 lot = next(l for l in lots if l["lines"] is all_text and l["line"] == i)
                 isin = None
                 for t in ([] if lot['m'].group('exp') else after[:3]):
@@ -209,13 +216,14 @@ def parse_pages(pages: List[List[Word]], file_name: str = "") -> ParsedStatement
                         isin = mm.group(1)
                         break
                 lot["isin"] = isin
-                desc_lines = [t for t in before if not TOTAL_RE.match(t) and "Instrument" not in t
-                              and not ISIN_RE.search(t.replace(" ", ""))]
+                desc_lines = [t for t in before if not _is_furniture(t) and not ISIN_RE.search(t.replace(" ", ""))]
                 pre = lot["m"].group("pre").strip()
                 tail = []
                 if lot["m"].group("exp"):   # option names wrap below the row too (e.g. "Put")
-                    tail = [t for t in after[:2] if not TOTAL_RE.match(t) and not HOLDING_RE.match(t)]
-                lot["desc"] = " ".join(desc_lines[-3:] + ([pre] if pre else []) + tail).strip()
+                    tail = [t for t in after[:2] if not _is_furniture(t) and not HOLDING_RE.match(t)]
+                raw = " ".join(desc_lines[-3:] + ([pre] if pre else []) + tail).strip()
+                lot["desc_raw"] = raw
+                lot["desc"] = clean_description(raw)
 
         elif title.startswith("Transactions"):
             cols = _tx_columns(lines)
@@ -355,6 +363,62 @@ def _assign(line: List[Word], cols: dict) -> Dict[str, str]:
     return {k: " ".join(v) for k, v in cells.items()}
 
 
+
+# --------------------------------------------------------------------------- #
+# Instrument names
+# --------------------------------------------------------------------------- #
+GROUP_HEADINGS = ("stocks", "exchangetradedproducts", "exchange traded products", "options", "funds",
+                  "mutualfunds", "mutual funds", "bonds", "cfds", "etfs", "etcs", "certificates")
+FURNITURE_WORDS = {"instrument", "symbol", "positionid", "opendate", "quantity", "conversionrate",
+                   "openingprice", "currentprice", "%pricechange", "p/l", "marketvalue", "currency"}
+KEEP_CASE = ("iShares", "eBay", "iPhone", "McDonald", "MicroStrategy", "PayPal", "YouTube")
+
+
+def _is_furniture(t: str) -> bool:
+    """Page furniture between holding rows: totals, headings, header words, dates."""
+    s = t.strip()
+    low = s.lower().replace(" ", "")
+    if not s or TOTAL_RE.match(s) or re.fullmatch(DATE_RE, s):
+        return True
+    if any(low.startswith(h.replace(" ", "")) for h in GROUP_HEADINGS) and len(s) < 60 and "(" not in s[:12] \
+            or low.startswith("exchangetraded"):
+        return True
+    words = [w.lower() for w in s.split()]
+    return all(w in FURNITURE_WORDS for w in words)
+
+
+def clean_description(raw: str) -> str:
+    """Tidy a name pulled from the PDF: drop ISIN labels and headings, re-space run-together words."""
+    s = raw or ""
+    s = re.sub(r"\(\s*ISIN\s*:?\s*[A-Z0-9]{0,12}\s*\)?", " ", s, flags=re.I)   # "(ISIN: XX..)"
+    s = re.sub(r"\bISIN\s*:?", " ", s, flags=re.I)
+    s = ISIN_RE.sub(" ", s)
+    words = s.split()
+    while words and words[0].lower() in FURNITURE_WORDS | {"stocks", "stock"}:   # leading heading words only
+        words.pop(0)
+    s = " ".join(words)
+    protected = {}
+    for n, kw in enumerate(KEEP_CASE):
+        if kw in s:
+            tok = f"\x00{n}\x00"
+            protected[tok] = kw
+            s = s.replace(kw, tok)
+    s = re.sub(r"(\x00\d+\x00)(?=[A-Z])", r"\1 ", s)            # iSharesCore -> iShares Core
+    s = re.sub(r"UCITSETF", "UCITS ETF", s)
+    s = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", s)                 # AcmeHoldings -> Acme Holdings
+    s = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z]{2,})", " ", s)        # EURCorp -> EUR Corp
+    s = re.sub(r"(?<=\d)(?=[A-Z][a-z])", " ", s)                # 100Eur -> 100 Eur
+    s = re.sub(r"(?<=[.,])(?=[A-Za-z])", " ", s)                 # Inc.Class -> Inc. Class
+    s = re.sub(r"(?<=[a-z])(?=\()", " ", s)                     # Name(ADR) -> Name (ADR)
+    for tok, kw in protected.items():
+        s = s.replace(tok, kw)
+    s = re.sub(r"\(\s*\)", " ", s)
+    if s.count("(") > s.count(")"):
+        s = s[:s.rfind("(")]
+    s = re.sub(r"\s+", " ", s).strip(" -,;:(")
+    return s
+
+
 def _unit_factors(qty: float, price: float, conv: float, value: float) -> Tuple[float, float]:
     """(contract multiplier, price scale) so that qty * price/scale * mult * conv ≈ value.
 
@@ -378,15 +442,18 @@ def _positions(lots: List[dict], warnings: List[str]) -> List[Position]:
         mult, scale = _unit_factors(qty, cp, conv, mv)
         op, cp = op / scale, cp / scale          # pence -> pounds when scale == 100
         desc = l.get("desc") or ""
+        raw_desc = l.get("desc_raw") or desc
         if m.group("exp"):
             exp = _date(m.group("exp"))
             strike = _num(m.group("strike")) or 0.0
-            m_pc = re.search(r"\bput\b|\bcall\b", desc, re.I) or re.search(r"(?<=\d)([PC])(?=\d)", desc)
+            m_pc = re.search(r"\bput\b|\bcall\b", raw_desc, re.I) or re.search(r"(?<=\d)([PC])(?=\d)", raw_desc)
             pc = (m_pc.group(0)[0].upper() if m_pc else "")
-            und = next((t for t in re.findall(r"\b[A-Z]{2,6}\b", desc) if t not in ("USD", "EUR", "GBP", "CHF", "CAD")), "OPT")
+            und = next((t for t in re.findall(r"\b[A-Z]{2,6}\b", raw_desc) if t not in ("USD", "EUR", "GBP", "CHF", "CAD")), "OPT")
             sym = f"{und} {exp:%d%b%y}".upper() + f" {strike:g} {pc}".rstrip()
             key = f"Saxo:OPT:{und}:{exp.isoformat()}:{strike:g}:{pc}"
             asset = "Option"
+            # option rows have no ISIN line to bound their names, so build a clean one
+            desc = f"{und} {exp:%d %b %Y} {strike:g} " + {"P": "Put", "C": "Call"}.get(pc, "Option")
         else:
             sym = m.group("sym") or m.group("pid")
             key = instrument_key(BANK, l.get("isin"), sym)
