@@ -177,6 +177,19 @@ def parse(raw: bytes, file_name: str = "") -> ParsedStatement:
             txs.append(Transaction(d, "sell", ccy, net or 0.0, instrument_key=key, symbol=name or sym,
                                    description=f"Sell {q:g} {sym} @ {price}", quantity=-q, price=price, fees=-costs,
                                    external_id=order or ext))
+        elif t in ("Dividend", "Capital Gain") and price and q:
+            # Swissquote books dividends net of foreign tax: unit price x quantity is the gross,
+            # the difference (also shown as 'Costs') is the tax withheld at source
+            gross = round(q * price, 2)
+            amt = net or 0.0
+            txs.append(Transaction(d, "dividend", ccy, gross if gross >= amt else amt, instrument_key=key,
+                                   symbol=name or sym or None, description=f"{t} (gross)" + (f": {name}" if name else ""),
+                                   external_id=ext))
+            wht = round(amt - gross, 2)
+            if wht < -0.005:
+                txs.append(Transaction(d, "withholding_tax", ccy, wht, instrument_key=key, symbol=name or sym or None,
+                                       description="Foreign tax withheld" + (f": {name}" if name else ""),
+                                       external_id=ext + ":wht"))
         elif t in SIMPLE:
             txs.append(Transaction(d, SIMPLE[t], ccy, net or 0.0, instrument_key=key if SIMPLE[t] == "dividend" else None,
                                    symbol=name or sym or None, description=f"{t}" + (f": {name}" if name else ""),

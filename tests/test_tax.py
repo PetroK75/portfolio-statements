@@ -226,7 +226,7 @@ def test_losses_carried_forward():
 def test_workbook_has_all_sheets():
     import io, openpyxl
     wb = openpyxl.load_workbook(io.BytesIO(workbook(_rep(), "2024/25")))
-    assert wb.sheetnames == ["Summary", "Disposals", "Proceeds", "Cost matching", "S104 pools", "Options (closed)",
+    assert wb.sheetnames == ["All years", "Summary", "Disposals", "Proceeds", "Cost matching", "S104 pools", "Options (closed)",
                              "Option cash flows", "Income", "Income summary"]
     assert wb["Disposals"].max_row == 2 and wb["Cost matching"].max_row == 3
 
@@ -334,3 +334,13 @@ def test_reversal_cancels_earlier_stock_dividend():
     d = rep.disposals[0]
     assert d.qty == 109 and d.unmatched_qty == 0 and d.cost == pytest.approx(1000)
     assert not any("consolidation" in n for n in rep.notes)
+
+
+def test_buckets_pivot():
+    from core.tax_report import buckets_pivot
+    rep = _rep()
+    pv = buckets_pivot(rep)
+    assert list(pv.columns) == ["2024/25"]
+    assert pv.loc[("Capital gains", "Shares – gains"), "2024/25"] == pytest.approx(115)
+    assert pv.loc[("Income", "Dividends (gross)"), "2024/25"] == pytest.approx(7.5)
+    assert pv.loc[("Capital gains", "Net chargeable gain (before annual exempt amount)"), "2024/25"] == pytest.approx(115)

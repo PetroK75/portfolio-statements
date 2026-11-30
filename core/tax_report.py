@@ -201,7 +201,10 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
     for r in inc.itertuples():
         d = _d(r.trade_date)
         v = gbp(r.amount, r.currency, d)
-        rows.append({"tax_year": tax_year(d), "date": d, "kind": INCOME_TYPES[r.tx_type],
+        kind = INCOME_TYPES[r.tx_type]
+        if r.tx_type == "interest":
+            kind = "Interest received" if (r.amount or 0) >= 0 else "Interest paid"
+        rows.append({"tax_year": tax_year(d), "date": d, "kind": kind,
                      "security": (getattr(r, "symbol", None) or "") if isinstance(getattr(r, "symbol", None), str) else "",
                      "description": str(getattr(r, "description", "") or "")[:80],
                      "currency": r.currency, "amount_ccy": r.amount, "fx": gbp_rate(r.currency, d, rates), "gbp": v})
@@ -320,6 +323,7 @@ def workbook(rep: TaxReport, year: str) -> bytes:
     ], columns=["item", "value"])
     inc = rep.income[rep.income["tax_year"] == year].drop(columns=["tax_year"])
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+        buckets_pivot(rep).round(2).to_excel(xw, sheet_name="All years")
         summary.to_excel(xw, sheet_name="Summary", index=False)
         disposals_table(rep, year).to_excel(xw, sheet_name="Disposals", index=False)
         proceeds_table(rep, year).to_excel(xw, sheet_name="Proceeds", index=False)
@@ -425,3 +429,60 @@ def _corporate_actions(tx: pd.DataFrame, acq: Dict[str, List[Trade]], disp: Dict
     if spin_offs:
         rep.notes.append("Spin-offs start at nil cost: " + ", ".join(sorted(map(str, spin_offs)))
                          + ". HMRC normally splits the original cost by first-day market values — adjust if needed.")
+
+
+
+# --------------------------------------------------------------------------- #
+# Tax buckets by tax year (the overview pivot)
+# --------------------------------------------------------------------------- #
+BUCKETS = [
+    ("Income", "Dividends (gross)"),
+    ("Income", "Foreign tax withheld"),
+    ("Income", "Interest received"),
+    ("Income", "Interest paid"),
+    ("Capital gains", "Shares – gains"),
+    ("Capital gains", "Shares – losses"),
+    ("Capital gains", "Options – gains"),
+    ("Capital gains", "Options – losses"),
+    ("Capital gains", "Net gain / loss for the year"),
+    ("Capital gains", "Losses brought forward"),
+    ("Capital gains", "Losses used"),
+    ("Capital gains", "Net chargeable gain (before annual exempt amount)"),
+    ("Capital gains", "Losses carried forward"),
+]
+
+
+def year_buckets(rep: TaxReport, year: str) -> Dict[str, float]:
+    inc = rep.income[rep.income["tax_year"] == year] if not rep.income.empty else rep.income
+    k = inc.groupby("kind")["gbp"].sum() if not inc.empty else pd.Series(dtype=float)
+    y = rep.years.get(year)
+    o = rep.option_years.get(year, {})
+    t = rep.totals.get(year)
+    lc = rep.losses.get(year, {})
+    return {
+        "Dividends (gross)": float(k.get("Dividends", 0.0)),
+        "Foreign tax withheld": float(k.get("Foreign tax withheld", 0.0)),
+        "Interest received": float(k.get("Interest received", 0.0)),
+        "Interest paid": float(k.get("Interest paid", 0.0)),
+        "Shares – gains": y.gains if y else 0.0,
+        "Shares – losses": y.losses if y else 0.0,
+        "Options – gains": o.get("gains", 0.0),
+        "Options – losses": o.get("losses", 0.0),
+        "Net gain / loss for the year": t.net if t else 0.0,
+        "Losses brought forward": lc.get("losses_bf", 0.0),
+        "Losses used": lc.get("used", 0.0),
+        "Net chargeable gain (before annual exempt amount)": lc.get("net_after_losses", 0.0),
+        "Losses carried forward": lc.get("losses_cf", 0.0),
+    }
+
+
+def tax_years(rep: TaxReport) -> List[str]:
+    return sorted(set(rep.years) | set(rep.option_years) | set(rep.income["tax_year"].dropna()))
+
+
+def buckets_pivot(rep: TaxReport) -> pd.DataFrame:
+    """Rows: tax buckets (section, label); columns: tax years (oldest first); values in £."""
+    years = tax_years(rep)
+    data = {y: year_buckets(rep, y) for y in years}
+    idx = pd.MultiIndex.from_tuples(BUCKETS, names=["", "bucket"])
+    return pd.DataFrame({y: [data[y][label] for _, label in BUCKETS] for y in years}, index=idx)

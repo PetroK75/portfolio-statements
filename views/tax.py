@@ -1,188 +1,234 @@
-"""UK tax-year view: capital gains (HMRC share matching) and income, in GBP."""
+"""UK tax-year view: capital gains (HMRC share matching), options and income, in GBP."""
 from __future__ import annotations
 
 import io
-from datetime import date
 
 import pandas as pd
 import streamlit as st
 
 from core import db, prices
 from core.state import engine
-from core.tax_report import (build, disposals_table, matching_table, pool_table, proceeds_table, workbook,
-                              year_end)
+from core.tax_report import (BUCKETS, build, buckets_pivot, disposals_table, matching_table, pool_table,
+                              proceeds_table, tax_years, workbook, year_buckets, year_end)
+
+GREEN, RED = "#2da44e", "#e5534b"
+MONEY = ("proceeds (ccy)", "proceeds £", "allowable cost £", "gain/loss £", "net proceeds (ccy)", "net proceeds £",
+         "cost (ccy)", "cost £", "pool cost £", "amount_ccy", "amount (ccy)", "gbp", "£", "open cash (ccy)",
+         "open cash £", "close cash (ccy)", "close cash £", "cash so far £", "GBP")
+RATES = ("rate GBP/ccy", "fx", "average £/share", "open rate", "close rate")
+PL = ("gain/loss £", "gbp", "£", "GBP")
+
+
+def gbp(x: float) -> str:
+    return f"£{x:,.0f}" if x >= 0 else f"−£{abs(x):,.0f}"
+
+
+QTY = ("quantity", "pool quantity")
+RENAME = {"amount_ccy": "amount (ccy)", "fx": "rate GBP/ccy", "gbp": "£"}
+
+
+def rows_height(n: int) -> int:
+    """Exact height for n rows plus the header (no empty filler row)."""
+    return 35 * (n + 1) + 3
+
+
+def _qty(v):
+    if not isinstance(v, (int, float)) or pd.isna(v):
+        return ""
+    return f"{v:,.6f}".rstrip("0").rstrip(".")
+
+
+def show(df: pd.DataFrame, height: int = None):
+    """Table with £ thousands separators, 6-dp rates, tidy quantities and gains green / losses red."""
+    if df is None or df.empty:
+        return
+    df = df.rename(columns=RENAME)
+    money = [c for c in df.columns if c in MONEY]
+    rates = [c for c in df.columns if c in RATES]
+    qty = [c for c in df.columns if c in QTY]
+    pl = [c for c in df.columns if c in PL]
+    sty = df.style.format({**{c: "{:,.2f}" for c in money}, **{c: "{:.6f}" for c in rates},
+                           **{c: _qty for c in qty}}, na_rep="")
+    if pl:
+        sty = sty.map(lambda v: f"color: {GREEN}" if isinstance(v, (int, float)) and v > 0
+                      else (f"color: {RED}" if isinstance(v, (int, float)) and v < 0 else ""), subset=pl)
+    st.dataframe(sty, hide_index=True, width="stretch", height=height or min(rows_height(len(df)), 420))
+
+
+eng = engine()
+pos = db.current_positions(eng)
+tx = db.all_transactions(eng)
+lots = db.read_table(eng, db.opening_lots)
+wrappers = db.account_wrappers(eng)
+
+# ------------------------------------------------------------------ compute
+rep, years = None, []
+if not (tx.empty and lots.empty):
+    ccys = tuple(sorted(set(tx.get("currency", pd.Series(dtype=str)).dropna()) - {"GBP"}))
+    first = pd.to_datetime(tx["trade_date"]).min() if not tx.empty else pd.Timestamp("2017-01-01")
+    rates = prices.gbp_rates(ccys, (first - pd.Timedelta(days=10)).strftime("%Y-%m-%d")) if ccys else {}
+    rep = build(tx, pos, lots, wrappers, rates)
+    years = tax_years(rep)
 
 st.title("Tax (UK)")
 st.caption("Working figures for Self Assessment, by UK tax year (6 April – 5 April), in GBP at each transaction "
-           "date's exchange rate. Not tax advice — check them with your adviser.")
-eng = engine()
+           "date's rate. Not tax advice — check them with your adviser.")
+if rep is None or not years:
+    st.info("Nothing taxable yet. Import statements first.")
+else:
+    if rep.notes:
+        with st.expander(f"⚠️  Things to check ({len(rep.notes)})"):
+            st.markdown("\n".join(f"- {n}" for n in rep.notes))
+
+    # ------------------------------------------------------------- 1. all years
+    st.subheader("All tax years")
+    pv = buckets_pivot(rep).reset_index()
+    pv.columns = ["section", "bucket"] + list(pv.columns[2:])
+    ycols = [c for c in pv.columns if c not in ("section", "bucket")]
+    pv.loc[pv["section"].duplicated(), "section"] = ""          # show each section name once
+    bold = {"Net gain / loss for the year", "Net chargeable gain (before annual exempt amount)"}
+    sty = (pv.style.format({c: (lambda v: "–" if abs(v) < 0.005 else (f"{v:,.0f}" if v >= 0 else f"({abs(v):,.0f})"))
+                            for c in ycols})
+           .map(lambda v: f"color: {RED}" if isinstance(v, (int, float)) and v < -0.005 else "", subset=ycols)
+           .apply(lambda r: ["font-weight: 700" if r["bucket"] in bold else "" for _ in r], axis=1))
+    st.dataframe(sty, hide_index=True, width="stretch", height=rows_height(len(pv)),
+                 column_config={"section": st.column_config.TextColumn("", width="small"),
+                                "bucket": st.column_config.TextColumn("all figures in £", width="large")})
+    st.caption("Negative amounts in brackets. Losses carry forward against later net gains; the annual exempt "
+               "amount is not deducted.")
+
+    # ------------------------------------------------------------- 2. one year
+    st.divider()
+    h1, h2 = st.columns([3, 2], vertical_alignment="bottom")
+    with h1:
+        st.subheader("Tax year")
+        year = st.pills("Tax year", list(reversed(years)), default=years[-1], selection_mode="single",
+                        label_visibility="collapsed") or years[-1]
+    h2.download_button(f"⬇  Excel workings {year}", workbook(rep, year), file_name=f"tax_{year.replace('/', '-')}.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary",
+                       width="stretch")
+    b = year_buckets(rep, year)
+    with st.container(border=True):
+        a1, a2, a3, a4 = st.columns(4)
+        a1.metric("Net chargeable gain", gbp(b["Net chargeable gain (before annual exempt amount)"]),
+                  help="After losses, before the annual exempt amount.")
+        a2.metric("Gains", gbp(b["Shares – gains"] + b["Options – gains"]))
+        a3.metric("Losses", gbp(b["Shares – losses"] + b["Options – losses"]))
+        a4.metric("Losses carried forward", gbp(b["Losses carried forward"]),
+                  help=f"Brought forward: {gbp(b['Losses brought forward'])}; used: {gbp(b['Losses used'])}")
+        i1, i2, i3, i4 = st.columns(4)
+        i1.metric("Dividends (gross)", gbp(b["Dividends (gross)"]))
+        i2.metric("Foreign tax withheld", gbp(b["Foreign tax withheld"]),
+                  help="May be claimable as foreign tax credit relief.")
+        i3.metric("Interest received", gbp(b["Interest received"]))
+        i4.metric("Interest paid", gbp(b["Interest paid"]))
+
+    # ------------------------------------------------------------- 3. bucket breakdowns
+    inc = rep.income[rep.income["tax_year"] == year].drop(columns=["tax_year"]).sort_values("date")
+
+    def income_section(title: str, kind: str):
+        items = inc[inc["kind"] == kind].drop(columns=["kind"])
+        st.markdown(f"##### {title}  ·  {gbp(items['gbp'].sum()) if not items.empty else '£0'}")
+        if items.empty:
+            st.caption("None in this tax year.")
+        else:
+            show(items)
+
+    st.markdown("#### Breakdown")
+    dt = disposals_table(rep, year)
+    st.markdown(f"##### Shares – disposals  ·  net {gbp(b['Shares – gains'] + b['Shares – losses'])}")
+    if dt.empty:
+        st.caption("No share disposals in this tax year.")
+    else:
+        show(dt)
+        with st.expander("Proceeds, sale by sale"):
+            st.caption("Net of dealing costs, converted at the GBP rate on the sale date.")
+            show(proceeds_table(rep, year))
+        with st.expander("Allowable cost: how each sale was matched"):
+            st.caption("Same-day and 30-day matches show the acquisitions used (original currency, rate on the "
+                       "purchase date, GBP). Section 104 matches use the pool's average cost at the time.")
+            show(matching_table(rep, year))
+        with st.expander("Section 104 pool history"):
+            sold = sorted({d_.security for d_ in rep.disposals if d_.tax_year == year},
+                          key=lambda k: str(rep.names.get(k, k)))
+            pick = st.selectbox("Security", sold, format_func=lambda k: str(rep.names.get(k, k)))
+            show(pool_table(rep, pick, year_end(year)))
+
+    oc = rep.option_closes
+    oc_y = oc[oc["tax_year"] == year].drop(columns=["tax_year"]) if not oc.empty else pd.DataFrame()
+    st.markdown(f"##### Options – closed positions  ·  net {gbp(b['Options – gains'] + b['Options – losses'])}")
+    if oc_y.empty:
+        st.caption("No option positions closed in this tax year.")
+    else:
+        show(oc_y)
+    oy = rep.options[rep.options["tax_year"] == year].drop(columns=["tax_year"]) if not rep.options.empty \
+        else pd.DataFrame()
+    if not oy.empty:
+        with st.expander("Option cash flows this tax year"):
+            show(oy.sort_values("date"))
+    if not rep.options_open.empty:
+        with st.expander(f"Options still open ({len(rep.options_open)}) — not taxed until closed"):
+            show(rep.options_open)
+
+    income_section("Dividends (gross)", "Dividends")
+    income_section("Foreign tax withheld", "Foreign tax withheld")
+    income_section("Interest received", "Interest received")
+    income_section("Interest paid", "Interest paid")
+
+    with st.expander("ⓘ  How the figures are worked out"):
+        st.markdown(
+            "- **Shares:** each sale is matched in HMRC's order — same-day purchases, then purchases in the next "
+            "30 days, then the Section 104 pool at average cost. Dealing costs are added to cost and taken off "
+            "proceeds. Moves between your own accounts are not sales; renames, exchanges and splits keep the "
+            "original cost; rights, stock dividends and spin-offs start at nil cost (spin-offs flagged).\n"
+            "- **Options:** opening and closing trades matched per contract (first in, first out); the net cash "
+            "is the gain or loss on the day the position closes (your chosen treatment).\n"
+            "- **Crypto staking:** zero-cost acquisitions taxed on disposal (your chosen treatment).\n"
+            "- **Dividends** are gross; tax withheld abroad is shown separately. Each amount uses the GBP rate on "
+            "its own date.")
+
+    with st.expander("Section 104 pools today"):
+        pools = pd.DataFrame([{"security": rep.names.get(k, k), "quantity": q, "pool cost £": c,
+                               "average £/share": c / q if q else None}
+                              for k, (q, c) in rep.pools.items() if abs(q) > 1e-9])
+        show(pools.sort_values("security") if not pools.empty else pools)
 
 # ------------------------------------------------------------------ settings
-with st.expander("Accounts: taxable, ISA or SIPP"):
-    w = db.account_wrappers(eng)
+with st.expander("⚙️  Settings: accounts and opening lots"):
+    st.markdown("##### Accounts")
+    st.caption("ISA, SIPP and other exempt accounts are left out of the tax figures.")
+    w = wrappers
     if w.empty:
         st.caption("No accounts yet.")
     else:
-        ed = st.data_editor(w, hide_index=True, width="stretch", key="wrap_ed", disabled=["account_id", "bank", "account_ref"],
-                            column_config={"wrapper": st.column_config.SelectboxColumn(
-                                options=["taxable", "ISA", "SIPP", "other-exempt"], required=True)})
+        ed = st.data_editor(w, hide_index=True, width="stretch", key="wrap_ed",
+                            disabled=["account_id", "bank", "account_ref"],
+                            column_config={"account_id": None, "wrapper": st.column_config.SelectboxColumn(
+                                "treatment", options=["taxable", "ISA", "SIPP", "other-exempt"], required=True)})
         if st.button("Save account settings"):
             for r in ed.itertuples():
                 db.set_wrapper(eng, int(r.account_id), r.wrapper)
             st.success("Saved.")
 
-pos = db.current_positions(eng)
-tx = db.all_transactions(eng)
-known = {}
-for df, name_col in ((pos, "description"), (tx, "symbol")):
-    if not df.empty:
-        for r in df.dropna(subset=["instrument_key"]).drop_duplicates("instrument_key").itertuples():
-            known.setdefault(r.instrument_key, getattr(r, name_col) or r.instrument_key)
-
-with st.expander("Opening lots (holdings brought in from elsewhere, e.g. rebased 5 April 2017 values)", expanded=False):
-    st.caption("CSV columns: date, gbp_cost, basis (purchased | rebased), instrument_description, quantity, notes. "
-               "Leave quantity blank to infer it from later sales plus what is still held. "
-               "Then link each lot to a security below.")
-    up = st.file_uploader("Import opening lots CSV", type=["csv"], key="lots_up")
-    if up is not None and st.button("Add these lots"):
-        df = pd.read_csv(io.BytesIO(up.getvalue()), comment="#")
-        rows = pd.DataFrame({
-            "lot_date": pd.to_datetime(df["date"]).dt.date, "gbp_cost": df["gbp_cost"].astype(float),
-            "basis": df["basis"].str.lower(), "description": df["instrument_description"],
-            "quantity": pd.to_numeric(df.get("quantity"), errors="coerce"), "notes": df.get("notes"),
-            "instrument_key": None})
-        existing = db.read_table(eng, db.opening_lots)
-        db.replace_rows(eng, db.opening_lots, pd.concat([existing, rows], ignore_index=True))
-        st.success(f"Added {len(rows)} lot(s). Link them to securities below.")
-    lots = db.read_table(eng, db.opening_lots)
-    if lots.empty:
-        lots = pd.DataFrame(columns=[c.name for c in db.opening_lots.columns])
-    options = sorted(known)
-    st.caption("Securities: " + "; ".join(f"{k} = {v}" for k, v in sorted(known.items(), key=lambda kv: str(kv[1]))[:80]))
+    st.markdown("##### Opening lots")
+    st.caption("Holdings brought in from elsewhere (e.g. rebased 5 April 2017 values). Easiest: upload your lots "
+               "CSV on the Import page; you can edit them here.")
+    known = {}
+    for df_, name_col in ((pos, "description"), (tx, "symbol")):
+        if not df_.empty:
+            for r in df_.dropna(subset=["instrument_key"]).drop_duplicates("instrument_key").itertuples():
+                known.setdefault(r.instrument_key, getattr(r, name_col) or r.instrument_key)
+    lots_view = lots if not lots.empty else pd.DataFrame(columns=[c.name for c in db.opening_lots.columns])
     lots_ed = st.data_editor(
-        lots, num_rows="dynamic", hide_index=True, width="stretch", key="lots_ed", disabled=["id"],
+        lots_view, num_rows="dynamic", hide_index=True, width="stretch", key="lots_ed", disabled=["id"],
         column_config={
-            "instrument_key": st.column_config.SelectboxColumn("security", options=options),
+            "id": None,
+            "instrument_key": st.column_config.SelectboxColumn("security", options=sorted(known),
+                                                               format_func=lambda k: str(known.get(k, k))),
             "basis": st.column_config.SelectboxColumn(options=["rebased", "purchased"], required=True),
-            "lot_date": st.column_config.DateColumn(required=True),
+            "lot_date": st.column_config.DateColumn("date", required=True),
             "gbp_cost": st.column_config.NumberColumn("GBP cost", format="%.2f", required=True),
         })
     if st.button("Save opening lots"):
         db.replace_rows(eng, db.opening_lots, lots_ed)
         st.success("Saved.")
-
-# ------------------------------------------------------------------ compute
-lots = db.read_table(eng, db.opening_lots)
-wrappers = db.account_wrappers(eng)
-if tx.empty and lots.empty:
-    st.info("No transactions yet. Import statements first.")
-    st.stop()
-ccys = tuple(sorted(set(tx.get("currency", pd.Series(dtype=str)).dropna()) - {"GBP"}))
-first = pd.to_datetime(tx["trade_date"]).min() if not tx.empty else pd.Timestamp("2017-01-01")
-rates = prices.gbp_rates(ccys, (first - pd.Timedelta(days=10)).strftime("%Y-%m-%d")) if ccys else {}
-rep = build(tx, pos, lots, wrappers, rates)
-
-for n in rep.notes:
-    st.warning(n)
-
-years = sorted(set(rep.years) | set(rep.option_years) | set(rep.income["tax_year"].dropna()), reverse=True)
-if not years:
-    st.info("Nothing taxable found yet.")
-    st.stop()
-year = st.selectbox("Tax year", years)
-
-# ------------------------------------------------------------------ summary
-st.markdown(f"#### Capital gains and losses {year}")
-y = rep.years.get(year)
-o = rep.option_years.get(year, {})
-t = rep.totals.get(year)
-lc = rep.losses.get(year, {})
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Total gains £", f"{t.gains:,.0f}" if t else "0")
-c2.metric("Total losses £", f"{t.losses:,.0f}" if t else "0")
-c3.metric("Total net £", f"{t.net:,.0f}" if t else "0")
-c4.metric("Share disposals", y.disposals if y else 0)
-e1, e2, e3, e4 = st.columns(4)
-e1.metric("Shares: net £", f"{y.net:,.0f}" if y else "0")
-e2.metric("Options: gains £", f"{o.get('gains', 0):,.0f}")
-e3.metric("Options: losses £", f"{o.get('losses', 0):,.0f}")
-e4.metric("Options: net £", f"{o.get('net', 0):,.0f}")
-d1, d2, d3 = st.columns(3)
-d1.metric("Losses brought forward £", f"{lc.get('losses_bf', 0):,.0f}")
-d2.metric("Net gain after losses £", f"{lc.get('net_after_losses', 0):,.0f}")
-d3.metric("Losses carried forward £", f"{lc.get('losses_cf', 0):,.0f}")
-st.caption("Gains and losses are shown separately; net losses carry forward and are set against later net gains "
-           "(before the annual exempt amount). Losses must have been reported to HMRC to be usable.")
-st.download_button("⬇ Download the full workings for this tax year (Excel)", workbook(rep, year),
-                   file_name=f"tax_{year.replace('/', '-')}.xlsx",
-                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
-
-money = {c: st.column_config.NumberColumn(format="%.2f") for c in
-         ("proceeds (ccy)", "proceeds £", "allowable cost £", "gain/loss £", "net proceeds (ccy)", "net proceeds £",
-          "cost (ccy)", "cost £", "pool cost £", "amount_ccy", "gbp")}
-rate = {c: st.column_config.NumberColumn(format="%.6f") for c in ("rate GBP/ccy", "fx", "average £/share")}
-
-st.markdown("##### Disposals")
-dt = disposals_table(rep, year)
-if dt.empty:
-    st.caption("No disposals in this tax year.")
-else:
-    st.dataframe(dt, hide_index=True, width="stretch", column_config={**money, **rate})
-    st.markdown("##### Proceeds, sale by sale")
-    st.caption("Net of dealing costs, converted at the GBP rate on the sale date.")
-    st.dataframe(proceeds_table(rep, year), hide_index=True, width="stretch", column_config={**money, **rate})
-    st.markdown("##### Allowable cost: how each sale was matched")
-    st.caption("Same-day and 30-day matches show the acquisitions used (original currency, rate on the purchase "
-               "date, GBP). Section 104 matches use the pool's average cost at the time of the sale.")
-    st.dataframe(matching_table(rep, year), hide_index=True, width="stretch", column_config={**money, **rate})
-
-    st.markdown("##### Section 104 pool history")
-    sold = sorted({d.security for d in rep.disposals if d.tax_year == year}, key=lambda k: str(rep.names.get(k, k)))
-    pick = st.selectbox("Security", sold, format_func=lambda k: str(rep.names.get(k, k)))
-    st.dataframe(pool_table(rep, pick, year_end(year)), hide_index=True, width="stretch", column_config={**money, **rate})
-
-# ------------------------------------------------------------------ options
-st.markdown(f"##### Options {year}")
-st.caption("Opening and closing trades are matched per contract (first in, first out). The gain or loss is the "
-           "net cash for the matched quantity — premium received or paid at the open plus the cash at the close "
-           "(buy-back, sale or settlement), including costs — recognised on the day the position is sold, bought "
-           "back, settled or expires. Each cash flow uses the GBP rate on its own date. Confirm with your adviser.")
-oc = rep.option_closes
-oc_y = oc[oc["tax_year"] == year].drop(columns=["tax_year"]) if not oc.empty else pd.DataFrame()
-if oc_y.empty:
-    st.caption("No option positions closed in this tax year.")
-else:
-    st.dataframe(oc_y, hide_index=True, width="stretch", column_config={
-        **{c: st.column_config.NumberColumn(format="%.2f") for c in
-           ("open cash (ccy)", "open cash £", "close cash (ccy)", "close cash £", "gain/loss £")},
-        **{c: st.column_config.NumberColumn(format="%.6f") for c in ("open rate", "close rate")}})
-if not rep.options_open.empty:
-    with st.expander(f"Option positions still open ({len(rep.options_open)}) — not taxed until closed"):
-        st.dataframe(rep.options_open, hide_index=True, width="stretch",
-                     column_config={"cash so far £": st.column_config.NumberColumn(format="%.2f")})
-oy = rep.options[rep.options["tax_year"] == year].drop(columns=["tax_year"]) if not rep.options.empty else pd.DataFrame()
-if not oy.empty:
-    with st.expander("Option cash flows in this tax year (detail)"):
-        st.dataframe(oy.sort_values("date"), hide_index=True, width="stretch",
-                     column_config={"amount (ccy)": st.column_config.NumberColumn(format="%.2f"),
-                                    "gbp": st.column_config.NumberColumn("£", format="%.2f"),
-                                    "rate GBP/ccy": st.column_config.NumberColumn(format="%.6f")})
-
-# ------------------------------------------------------------------ income
-st.markdown(f"#### Income {year}")
-inc = rep.income[rep.income["tax_year"] == year]
-if inc.empty:
-    st.caption("No dividends or interest in this tax year.")
-else:
-    summary = inc.groupby("kind", as_index=False)["gbp"].sum().rename(columns={"gbp": "GBP"})
-    st.dataframe(summary.round(2), hide_index=True, width="stretch")
-    st.markdown("##### Income, item by item")
-    st.dataframe(inc.drop(columns=["tax_year"]).sort_values("date"), hide_index=True, width="stretch",
-                 column_config={**money, **rate})
-
-# ------------------------------------------------------------------ pools now
-with st.expander("Section 104 pools now (all securities)"):
-    pools = pd.DataFrame([{"security": rep.names.get(k, k), "quantity": q, "pool cost £": round(c, 2),
-                           "average £/share": round(c / q, 6) if q else None}
-                          for k, (q, c) in rep.pools.items() if abs(q) > 1e-9])
-    st.dataframe(pools, hide_index=True, width="stretch") if not pools.empty else st.caption("No open pools.")

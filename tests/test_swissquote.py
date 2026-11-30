@@ -68,3 +68,14 @@ def test_suggest_own_transfer_pairs():
     ])
     pairs = suggest_pairs(p)
     assert len(pairs) == 1 and pairs[0]["out_id"] == 1 and pairs[0]["in_id"] == 2 and pairs[0]["days_apart"] == 2
+
+
+def test_dividend_recorded_gross_with_withholding():
+    raw = RAW.decode().replace(
+        "15-06-2024 09:00:00;9000006;Dividend;ACME;Acme Corp;US0000000001;50.0;0.4;0.0;0.0;20.0;19620.0;USD",
+        "15-06-2024 09:00:00;9000006;Dividend;ACME;Acme Corp;US0000000001;1.0;23.53;3.53;0.0;20.0;19620.0;USD").encode()
+    st = swissquote.parse(raw)
+    div = [t for t in st.transactions if t.tx_type == "dividend"][0]
+    wht = [t for t in st.transactions if t.tx_type == "withholding_tax"][0]
+    assert div.amount == pytest.approx(23.53) and wht.amount == pytest.approx(-3.53)
+    assert st.all_checks_ok          # cash still reconciles: gross + withholding = net
