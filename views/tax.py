@@ -143,18 +143,30 @@ else:
 
 # ------------------------------------------------------------------ options
 st.markdown(f"##### Options {year}")
-st.caption("Every option cash flow is treated as a gain (money in, e.g. premium received) or a loss (money out, "
-           "e.g. premium paid, commissions, fees, cash settlement paid) in the tax year it occurs — as you chose. "
-           "Expiries with no cash have no effect. Confirm this treatment with your adviser.")
-ot = rep.options[rep.options["tax_year"] == year].drop(columns=["tax_year"]).sort_values("date") \
-    if not rep.options.empty else pd.DataFrame()
-if ot.empty:
-    st.caption("No option cash flows in this tax year.")
+st.caption("Opening and closing trades are matched per contract (first in, first out). The gain or loss is the "
+           "net cash for the matched quantity — premium received or paid at the open plus the cash at the close "
+           "(buy-back, sale or settlement), including costs — recognised on the day the position is sold, bought "
+           "back, settled or expires. Each cash flow uses the GBP rate on its own date. Confirm with your adviser.")
+oc = rep.option_closes
+oc_y = oc[oc["tax_year"] == year].drop(columns=["tax_year"]) if not oc.empty else pd.DataFrame()
+if oc_y.empty:
+    st.caption("No option positions closed in this tax year.")
 else:
-    st.dataframe(ot, hide_index=True, width="stretch",
-                 column_config={"amount (ccy)": st.column_config.NumberColumn(format="%.2f"),
-                                "gbp": st.column_config.NumberColumn("£", format="%.2f"),
-                                "rate GBP/ccy": st.column_config.NumberColumn(format="%.6f")})
+    st.dataframe(oc_y, hide_index=True, width="stretch", column_config={
+        **{c: st.column_config.NumberColumn(format="%.2f") for c in
+           ("open cash (ccy)", "open cash £", "close cash (ccy)", "close cash £", "gain/loss £")},
+        **{c: st.column_config.NumberColumn(format="%.6f") for c in ("open rate", "close rate")}})
+if not rep.options_open.empty:
+    with st.expander(f"Option positions still open ({len(rep.options_open)}) — not taxed until closed"):
+        st.dataframe(rep.options_open, hide_index=True, width="stretch",
+                     column_config={"cash so far £": st.column_config.NumberColumn(format="%.2f")})
+oy = rep.options[rep.options["tax_year"] == year].drop(columns=["tax_year"]) if not rep.options.empty else pd.DataFrame()
+if not oy.empty:
+    with st.expander("Option cash flows in this tax year (detail)"):
+        st.dataframe(oy.sort_values("date"), hide_index=True, width="stretch",
+                     column_config={"amount (ccy)": st.column_config.NumberColumn(format="%.2f"),
+                                    "gbp": st.column_config.NumberColumn("£", format="%.2f"),
+                                    "rate GBP/ccy": st.column_config.NumberColumn(format="%.6f")})
 
 # ------------------------------------------------------------------ income
 st.markdown(f"#### Income {year}")

@@ -225,3 +225,67 @@ def gbp_rate(ccy: str, on: date, rates: Dict[str, "pd.Series"]) -> Optional[floa
         return None
     s = s[s.index <= pd.Timestamp(on)]
     return float(s.iloc[-1]) if not s.empty else None
+
+
+
+# --------------------------------------------------------------------------- #
+# Options: gains/losses recognised when the position closes
+# --------------------------------------------------------------------------- #
+@dataclass
+class OptionFlow:
+    date: date
+    contract: str
+    qty: float            # signed: + bought, - sold (writing an option = negative)
+    gbp: float            # signed cash in GBP: + received, - paid (incl. costs); 0 for expiry
+    ccy: str = "GBP"
+    amount_ccy: float = 0.0
+    fx: Optional[float] = None
+    ref: str = ""
+
+
+def match_options(flows: List[OptionFlow]):
+    """Match opening and closing trades per contract, first in first out.
+
+    A closing trade (opposite sign to the open position) closes the earliest open
+    lots. The result for each matched quantity = its share of the opening cash +
+    its share of the closing cash, recognised on the closing date (tax year of
+    the close). Expiries are closing trades with no cash. A closing trade larger
+    than the open position opens the remainder the other way.
+    Returns (closed rows, still-open lots)."""
+    closed, still_open = [], []
+    by_contract: Dict[str, List[OptionFlow]] = defaultdict(list)
+    for f in flows:
+        by_contract[f.contract].append(f)
+    for contract, fs in by_contract.items():
+        queue: List[list] = []        # [OptionFlow, remaining signed qty]
+        for f in sorted(fs, key=lambda x: (x.date, x.qty)):
+            if not f.qty:
+                continue
+            rem = f.qty
+            while rem and queue and (queue[0][1] > 0) != (rem > 0):
+                lot = queue[0]
+                q = min(abs(rem), abs(lot[1]))
+                o_share, c_share = q / abs(lot[0].qty), q / abs(f.qty)
+                closed.append({
+                    "close date": f.date, "tax_year": tax_year(f.date), "contract": contract,
+                    "position": "short (written)" if lot[1] < 0 else "long (bought)", "quantity": q,
+                    "open date": lot[0].date, "open ccy": lot[0].ccy, "open cash (ccy)": lot[0].amount_ccy * o_share,
+                    "open rate": lot[0].fx, "open cash £": lot[0].gbp * o_share,
+                    "close ccy": f.ccy, "close cash (ccy)": f.amount_ccy * c_share, "close rate": f.fx,
+                    "close cash £": f.gbp * c_share,
+                    "gain/loss £": lot[0].gbp * o_share + f.gbp * c_share,
+                    "close type": "expiry (no cash)" if abs(f.gbp) < 0.005 else ("bought back" if lot[1] < 0 else "sold / settled"),
+                })
+                lot[1] += q if lot[1] < 0 else -q
+                rem += q if rem < 0 else -q
+                if abs(lot[1]) < 1e-12:
+                    queue.pop(0)
+            if abs(rem) > 1e-12:
+                part = OptionFlow(f.date, contract, rem, f.gbp * abs(rem) / abs(f.qty), f.ccy,
+                                  f.amount_ccy * abs(rem) / abs(f.qty), f.fx, f.ref)
+                queue.append([part, rem])
+        for lot, rem in queue:
+            still_open.append({"contract": contract, "open date": lot.date, "quantity": rem,
+                               "cash so far £": lot.gbp * abs(rem) / abs(lot.qty)})
+    closed.sort(key=lambda r: (r["close date"], r["contract"]))
+    return closed, still_open

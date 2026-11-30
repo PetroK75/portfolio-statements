@@ -226,28 +226,38 @@ def test_losses_carried_forward():
 def test_workbook_has_all_sheets():
     import io, openpyxl
     wb = openpyxl.load_workbook(io.BytesIO(workbook(_rep(), "2024/25")))
-    assert wb.sheetnames == ["Summary", "Disposals", "Proceeds", "Cost matching", "S104 pools", "Options", "Income",
-                             "Income summary"]
+    assert wb.sheetnames == ["Summary", "Disposals", "Proceeds", "Cost matching", "S104 pools", "Options (closed)",
+                             "Option cash flows", "Income", "Income summary"]
     assert wb["Disposals"].max_row == 2 and wb["Cost matching"].max_row == 3
 
 
 
-def test_option_cash_flows_are_gains_and_losses():
-    rates = {"USD": pd.Series([0.8], index=pd.to_datetime(["2020-01-01"]))}
+def test_options_recognised_when_closed():
+    rates = {"USD": pd.Series([0.8, 0.75], index=pd.to_datetime(["2020-01-01", "2025-01-01"]))}
     tx = _tx([
-        (1, "2024-05-01", "sell", "Saxo:OPTION", -2, 800, "USD", "Option SPX 5000P", "premium received"),   # +£640
-        (1, "2024-06-01", "buy", "Saxo:OPTION", 2, -300, "USD", "Option SPX 5000P", "bought back"),          # -£240
-        (1, "2024-06-21", "buy", "Saxo:OPTION", 1, 0, "USD", "Option SPX 4800P", "expired"),                 # no cash
-        (1, "2025-05-01", "buy", "Saxo:OPTION", 1, -100, "USD", "Option SPX 6000C", "bought"),               # -£80
-        (1, "2024-07-01", "buy", "US0000000001", 10, -1000, "USD", "AAA", ""),
-        (1, "2024-08-01", "sell", "US0000000001", -10, 1500, "USD", "AAA", ""),                              # +£400
+        # short put: write 2 on 1 Mar 2025 (+$800 @0.75 = +£600), buy back 1 on 1 May 2025 (-$300 @0.75 = -£225),
+        # the other 1 expires worthless on 20 Jun 2025 -> both closes fall in 2025/26
+        (1, "2025-03-01", "sell", "Saxo:OPTION", -2, 800, "USD", "Option SPX 5000P", "write"),
+        (1, "2025-05-01", "buy", "Saxo:OPTION", 1, -300, "USD", "Option SPX 5000P", "buy back"),
+        (1, "2025-06-20", "buy", "Saxo:OPTION", 1, 0, "USD", "Option SPX 5000P", "expiry"),
+        # long call bought in 2024/25 (-$100 @0.8 = -£80), sold in 2025/26 (+$250 @0.75 = +£187.50)
+        (1, "2024-12-02", "buy", "Saxo:OPTION", 1, -100, "USD", "Option SPX 6000C", "buy"),
+        (1, "2025-04-10", "sell", "Saxo:OPTION", -1, 250, "USD", "Option SPX 6000C", "sell"),
+        # still open at the end: written in 2025/26, not yet closed
+        (1, "2025-09-01", "sell", "Saxo:OPTION", -1, 500, "USD", "Option SPX 5500P", "write"),
     ])
     rep = build(tx, pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), rates)
-    assert len(rep.options) == 3                                   # zero-cash expiry left out
-    o = rep.option_years["2024/25"]
-    assert o["gains"] == pytest.approx(640) and o["losses"] == pytest.approx(-240) and o["net"] == pytest.approx(400)
-    t = rep.totals["2024/25"]
-    assert t.gains == pytest.approx(1040) and t.losses == pytest.approx(-240) and t.net == pytest.approx(800)
-    assert rep.option_years["2025/26"]["net"] == pytest.approx(-80)
-    assert rep.losses["2025/26"]["losses_cf"] == pytest.approx(80)  # option loss carried forward
-    assert not any("option" in n.lower() for n in rep.notes)
+    oc = rep.option_closes
+    assert list(oc["close type"]) == ["sold / settled", "bought back", "expiry (no cash)"]
+    assert set(oc["tax_year"]) == {"2025/26"}                      # nothing recognised when opened
+    bb = oc[oc["close type"] == "bought back"].iloc[0]
+    assert bb["open cash £"] == pytest.approx(300) and bb["close cash £"] == pytest.approx(-225)
+    assert bb["gain/loss £"] == pytest.approx(75)
+    ex = oc[oc["close type"] == "expiry (no cash)"].iloc[0]
+    assert ex["gain/loss £"] == pytest.approx(300)                 # half the premium kept on expiry
+    lc = oc[oc["contract"] == "Option SPX 6000C"].iloc[0]
+    assert lc["open rate"] == pytest.approx(0.8) and lc["gain/loss £"] == pytest.approx(107.5)
+    o = rep.option_years["2025/26"]
+    assert o["net"] == pytest.approx(75 + 300 + 107.5) and "2024/25" not in rep.option_years
+    assert len(rep.options_open) == 1 and rep.options_open.iloc[0]["quantity"] == -1
+    assert len(rep.options) == 5                                   # cash-flow detail (expiry has no cash)
