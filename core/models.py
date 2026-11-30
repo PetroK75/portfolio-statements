@@ -60,10 +60,13 @@ class Transaction:
     fees: float = 0.0
     realized_pnl: Optional[float] = None
     settle_date: Optional[date] = None
+    external_id: Optional[str] = None       # bank's own id (e.g. Saxo Trade ID), if any
 
     def fingerprint(self, account_ref: str) -> str:
         """Deterministic id so re-importing an overlapping statement does not
-        duplicate transactions."""
+        duplicate transactions. Uses the bank's own id when there is one."""
+        if self.external_id:
+            return hashlib.sha256(f"{account_ref}|id|{self.external_id}|{self.tx_type}".encode()).hexdigest()[:32]
         raw = "|".join(str(x) for x in (
             account_ref, self.trade_date, self.tx_type, self.currency,
             round(self.amount, 4), self.instrument_key, self.description,

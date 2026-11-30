@@ -21,7 +21,8 @@ USD or GBP. This app is separate from `portfolio-dashboard` and does not touch i
 app.py                     navigation, password gate, currency picker
 core/models.py             bank-agnostic Position / Transaction / Cash / Check
 core/parsers/ibkr.py       IBKR Activity Statement CSV (section-based)
-core/parsers/saxo.py       Saxo Aggregated Amounts Excel (values, bookings, account value)
+core/parsers/saxo_pdf.py   Saxo Transaction and balance report PDF (recommended for Saxo)
+core/parsers/saxo.py       Saxo Aggregated Amounts Excel (values only, no quantities)
 core/parsers/__init__.py   parser registry + format detection
 core/db.py                 schema (SQLAlchemy Core) + reads/writes
 core/portfolio.py          valuation: live/statement price, FX, overrides, day/MTD
@@ -71,6 +72,19 @@ cp .streamlit/secrets.toml.example .streamlit/secrets.toml   # set a password; s
    password is the only gate, so use a long random one.
 
 ## Saxo notes
+
+**Use the "Transaction and balance report" PDF.** It has holdings with
+quantity, opening price, current price, market value and ISIN; every booking
+with Saxo's Trade ID (used to detect duplicates across reports); and the
+account overview. Blocking checks: holdings value per currency sub-account =
+Saxo's "Value of positions", each holdings table adds up to its printed total,
+and start cash + every booked amount = end cash per sub-account. Options are
+keyed by underlying, expiry, strike and put/call (multiplier detected).
+
+The older Excel route is described below; don't import both for the same
+period, or transactions appear twice (the duplicate scan would flag them).
+
+### Aggregated Amounts (Excel)
 
 The "Aggregated Amounts" export gives each holding's **value**, not its quantity,
 and no ISINs (instruments are keyed by Saxo's UIC). The app stores the value

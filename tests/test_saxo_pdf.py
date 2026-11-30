@@ -1,0 +1,88 @@
+import copy
+from datetime import date
+
+import pytest
+
+from core import db
+from core.parsers import saxo_pdf
+from tests import saxo_pdf_fixture as fx
+
+
+@pytest.fixture
+def st():
+    return saxo_pdf.parse_pages(fx.pages())
+
+
+def test_header(st):
+    assert st.bank == "Saxo" and st.account_ref == "12345" and st.base_currency == "EUR"
+    assert (st.period_start, st.period_end) == (date(2026, 10, 1), date(2026, 10, 31))
+
+
+def test_holdings_with_quantity_cost_isin(st):
+    by = {p.instrument_key: p for p in st.positions}
+    etf = by["DE0005933931"]
+    assert etf.quantity == 100 and etf.symbol == "EXS1:xetr" and etf.currency == "EUR"
+    assert etf.cost_basis == pytest.approx(15010) and etf.market_value == pytest.approx(15500)
+    assert etf.close_price == 155 and etf.multiplier == 1
+
+
+def test_option_holding(st):
+    opt = next(p for p in st.positions if p.asset_class == "Option")
+    assert opt.instrument_key == "Saxo:OPT:SPX:2026-12-18:5000:P"
+    assert opt.quantity == -2 and opt.multiplier == 100
+    assert opt.cost_basis == pytest.approx(-2 * 40 * 100) and opt.market_value == pytest.approx(-6000)
+    assert opt.isin is None
+
+
+def test_cash_from_overview(st):
+    assert {c.currency: c.amount for c in st.cash} == {"EUR": 5000, "USD": 18010}
+    assert st.totals["account_value_client_ccy"] == pytest.approx(31750.40)
+
+
+def test_transactions(st):
+    by_type = sorted(t.tx_type for t in st.transactions)
+    assert by_type == ["buy", "deposit", "deposit", "dividend", "sell", "withdrawal"]
+    buy = next(t for t in st.transactions if t.tx_type == "buy")
+    assert buy.external_id == "5550001111" and buy.quantity == 100 and buy.amount == -15010 and buy.fees == -10
+    sell = next(t for t in st.transactions if t.tx_type == "sell")
+    assert sell.quantity == -2 and sell.amount == pytest.approx(7997.5)
+
+
+def test_checks_all_pass(st):
+    status = {c.name: c.status for c in st.checks}
+    assert status == {
+        "Holdings value (EUR)": "ok", "Holdings value (USD)": "ok", "Holdings page totals": "ok",
+        "Cash = start + bookings (EUR)": "ok", "Cash = start + bookings (USD)": "ok",
+    }
+    assert st.all_checks_ok
+
+
+def test_missing_booking_blocks():
+    pages = fx.pages()
+    pages[4] = [w for w in pages[4] if abs(w.top - 150) > 1]          # drop the EUR withdrawal row
+    st = saxo_pdf.parse_pages(pages)
+    assert {c.name: c.status for c in st.checks}["Cash = start + bookings (EUR)"] == "mismatch"
+    assert not st.all_checks_ok
+
+
+def test_missing_holding_blocks():
+    pages = fx.pages()
+    pages[2] = [w for w in pages[2] if abs(w.top - 72) > 1]           # drop the ETF row
+    st = saxo_pdf.parse_pages(pages)
+    assert not st.all_checks_ok
+
+
+def test_trade_id_dedupe_across_reports(st, tmp_path):
+    engine = db.make_engine(f"sqlite:///{tmp_path/'t.db'}")
+    db.save_statement(engine, st, "oct.pdf", "a" * 64, saxo_pdf.NAME)
+    # a later report covering the same trade, laid out differently (description text changed)
+    later = copy.deepcopy(st)
+    for t in later.transactions:
+        if t.external_id:
+            t.description = "different layout " + t.description
+    pv = db.preview_transactions(engine, later)
+    assert pv["duplicates"] == len(st.transactions)
+
+
+def test_detect_rejects_non_pdf():
+    assert not saxo_pdf.sniff(b"Statement,Header,Field Name,Field Value\n")
