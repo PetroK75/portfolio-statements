@@ -167,9 +167,22 @@ ALL_TABLES = [t.name for t in metadata.sorted_tables]
 # --------------------------------------------------------------------------- #
 # Engine
 # --------------------------------------------------------------------------- #
+def normalize_url(url: str) -> str:
+    """Pin the Postgres driver to psycopg2 (what requirements.txt installs).
+
+    Newer SQLAlchemy releases default plain `postgresql://` to psycopg v3, so
+    leaving the driver implicit breaks when the cloud installs a newer version.
+    Supabase hands out `postgresql://` (or legacy `postgres://`) strings.
+    """
+    url = url.strip()
+    for prefix in ("postgres://", "postgresql://", "postgresql+psycopg://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg2://" + url[len(prefix):]
+    return url
+
+
 def make_engine(url: str) -> Engine:
-    if url.startswith("postgres://"):
-        url = "postgresql://" + url[len("postgres://"):]
+    url = normalize_url(url)
     kwargs = {"pool_pre_ping": True}
     if url.startswith("postgresql"):
         kwargs["connect_args"] = {"sslmode": "require"}
