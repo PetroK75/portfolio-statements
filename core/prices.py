@@ -26,7 +26,8 @@ def closes(tickers: Tuple[str, ...], start: str) -> pd.DataFrame:
     if isinstance(c, pd.Series):
         c = c.to_frame(tickers[0])
     c.index = pd.to_datetime(c.index).tz_localize(None).normalize()
-    return c.sort_index().ffill()
+    # no forward-fill: a missing day must stay visible so stale prices can be detected
+    return c.sort_index()
 
 
 @st.cache_data(ttl=86400, show_spinner=False)

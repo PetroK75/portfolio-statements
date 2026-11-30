@@ -94,3 +94,29 @@ def test_display_name_from_ticker_map():
     closes = pd.DataFrame({"EXS1.DE": [160, 175, 180]}, index=IDX)
     v = value_positions(pos, tmap, pd.DataFrame(), "EUR", closes, {"EXS1.DE": "EUR"}).iloc[0]
     assert v.description == "iShares Core DAX UCITS ETF (DE)"
+
+
+def test_price_as_of_and_stale_flag():
+    """A ticker whose Yahoo data stopped days ago is flagged; a fresh one isn't."""
+    idx = pd.to_datetime(["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-25", "2026-11-26"])
+    closes = pd.DataFrame({
+        "EXS1.DE": [150, 151, 152, 160, 161],                 # fresh to 26 Nov
+        "AAPL":    [220, 221, 222, np.nan, np.nan],           # nothing since 4 Nov
+        "USDEUR=X": [0.9, 0.9, 0.9, 0.92, 0.92],
+    }, index=idx)
+    tmap = pd.DataFrame(dict(instrument_key=["DE0005933931", "US0378331005"], yahoo_ticker=["EXS1.DE", "AAPL"],
+                             price_divisor=[1.0, 1.0]))
+    pos = _pos()
+    pos.loc[1, ["instrument_key", "symbol", "currency"]] = ["US0378331005", "AAPL", "USD"]
+    v = value_positions(pos.iloc[:2], tmap, pd.DataFrame(), "EUR", closes, {"EXS1.DE": "EUR", "AAPL": "USD"},
+                        today=pd.Timestamp("2026-11-27")).set_index("symbol")
+    assert str(v.loc["EXS1", "price_as_of"]) == "2026-11-26" and not v.loc["EXS1", "stale"]
+    assert str(v.loc["AAPL", "price_as_of"]) == "2026-11-04" and v.loc["AAPL", "stale"]
+    assert np.isclose(v.loc["AAPL", "price"], 222)            # last real close, not forward-filled
+
+
+def test_statement_priced_carries_statement_date():
+    pos = _pos().iloc[[2]]                                     # option, no ticker
+    closes = pd.DataFrame({"USDEUR=X": [0.9, 0.92, 0.92]}, index=IDX)
+    v = value_positions(pos, pd.DataFrame(), pd.DataFrame(), "EUR", closes, {}).iloc[0]
+    assert str(v.price_as_of) == "2026-09-30" and not v.stale

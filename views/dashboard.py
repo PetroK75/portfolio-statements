@@ -61,6 +61,14 @@ if not vp.empty:
     if len(stale):
         st.caption(f"{len(stale)} position(s) valued at statement price (no Yahoo ticker mapped) — "
                    "map them on the Mapping page for live prices.")
+    stale_live = vp[vp["stale"]]
+    if len(stale_live):
+        st.warning(f"{len(stale_live)} live price(s) are more than a few business days old — check the ticker "
+                   f"on the Mapping page: {', '.join(stale_live['symbol'].astype(str))}.")
+    if len(stale):
+        st.caption(f"Statement prices date from {pd.to_datetime(stale['price_as_of']).min():%d %b %Y}"
+                   + (f" to {pd.to_datetime(stale['price_as_of']).max():%d %b %Y}."
+                      if stale['price_as_of'].nunique() > 1 else "."))
     if vp["value"].isna().any():
         st.warning("Some values couldn't be converted (missing FX). Check the Positions table.")
 
@@ -93,8 +101,8 @@ if not vp.empty:
     st.markdown("#### Positions")
     banks = st.multiselect("Banks", sorted(vp.bank.unique()), default=sorted(vp.bank.unique()))
     show = vp[vp.bank.isin(banks)].sort_values("value", ascending=False)
-    st.dataframe(_r(show)[["bank", "symbol", "description", "ticker", "price_source", "quantity", "currency",
-                       "price", "value", "day_change", "mtd_change", "cost", "unrealised", "cost_overridden", "as_of"]],
+    st.dataframe(_r(show)[["bank", "symbol", "description", "ticker", "price_source", "price_as_of", "stale",
+                       "quantity", "currency", "price", "value", "day_change", "mtd_change", "cost", "unrealised", "cost_overridden", "as_of"]],
                  hide_index=True, width="stretch", column_config={
                      c: st.column_config.NumberColumn(format="localized")
                      for c in ("value", "day_change", "mtd_change", "cost", "unrealised")

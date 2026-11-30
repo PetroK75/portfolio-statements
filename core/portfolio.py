@@ -41,10 +41,15 @@ def fx_points(ccy: str, rep: str, closes: pd.DataFrame):
     return (np.nan, np.nan, np.nan)
 
 
+STALE_BUSINESS_DAYS = 3   # a live price older than this many business days is flagged
+
+
 def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, rep: str,
-                    closes: pd.DataFrame, quote_ccy: Dict[str, str]) -> pd.DataFrame:
+                    closes: pd.DataFrame, quote_ccy: Dict[str, str],
+                    today: Optional[pd.Timestamp] = None) -> pd.DataFrame:
     if pos.empty:
         return pos
+    today_ts = pd.Timestamp(today or pd.Timestamp.today()).normalize()
     pos = pos.copy()
     tick = dict(zip(tmap.get("instrument_key", []), tmap.get("yahoo_ticker", [])))
     div = dict(zip(tmap.get("instrument_key", []), tmap.get("price_divisor", [])))
@@ -64,7 +69,7 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
         mult = r.multiplier if pd.notna(r.multiplier) and r.multiplier else 1.0
         has_qty = pd.notna(r.quantity) and r.quantity != 0
         mv = r.market_value if pd.notna(r.market_value) else np.nan
-        src, ccy, units, shown_price = "statement", r.currency, None, None
+        src, ccy, units, shown_price, price_date = "statement", r.currency, None, None, None
 
         if t and t in closes.columns and closes[t].notna().any():
             qc = quote_ccy.get(t) or r.currency
@@ -72,7 +77,8 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
             if qc == "GBp":           # London pence quotes → GBP
                 qc, d = "GBP", 100.0
             series = closes[t] / d
-            p_last, p_prev, p_m = _series_points(series)
+            p_last, p_prev, p_m = _series_points(series, today_ts)
+            price_date = series.dropna().index[-1]
             if has_qty:
                 units, ccy, src = r.quantity * mult, qc.upper(), "live"
             else:
@@ -117,6 +123,8 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
             unrealised=v_now - cost if pd.notna(cost) else np.nan,
             cost_overridden=(r.account_id, r.instrument_key) in cost_ovr or (None, r.instrument_key) in cost_ovr,
             as_of=r.as_of,
+            price_as_of=(price_date if src == "live" else pd.Timestamp(r.as_of)).date(),
+            stale=bool(src == "live" and np.busday_count(price_date.date(), today_ts.date()) > STALE_BUSINESS_DAYS),
         ))
     return pd.DataFrame(rows)
 
