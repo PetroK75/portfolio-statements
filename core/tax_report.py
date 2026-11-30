@@ -110,8 +110,37 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
         if isinstance(getattr(r, "symbol", None), str):
             rep.names.setdefault(r.instrument_key, r.symbol)
 
+    # ---- moves between your own accounts (see core/transfers.py): no sale, no purchase;
+    # the Section 104 pool covers all your accounts, so the original purchase cost carries over.
+    from core.transfers import pair_transfers
+    paired_in, paired_out, moved = pair_transfers(tx, positions)
+    if paired_in:
+        rep.notes.append(f"{len(paired_in)} move(s) between your own accounts recognised — no sale or purchase; "
+                         "the original purchase cost carries over.")
+    xin = tx[(tx["tx_type"] == "transfer_in") & tx["instrument_key"].notna()]
+    xout = tx[(tx["tx_type"] == "transfer_out") & tx["instrument_key"].notna()]
+    unpaired_out = xout.drop(index=[i for i in paired_out if i in xout.index])
+    unpaired_out = unpaired_out[~unpaired_out["instrument_key"].map(lambda k: str(k).startswith("Saxo:OPTION"))]
+    if len(unpaired_out):
+        rep.notes.append(f"{len(unpaired_out)} transfer(s) out with no matching transfer in — shares that left "
+                         "the accounts in the app (not treated as a sale).")
+    xin = xin.drop(index=[i for i in paired_in if i in xin.index])
+    # staking: crypto credits that aren't a move are zero-cost acquisitions (your chosen treatment)
+    staking = xin[xin["description"].astype(str).str.startswith("Crypto Deposit")]
+    for r in staking.itertuples():
+        acq[r.instrument_key].append(Trade(_d(r.trade_date), float(r.quantity), 0.0, "staking (zero cost, as chosen)",
+                                           ccy=r.currency or "GBP", amount_ccy=0.0, fx=None))
+        rep.names.setdefault(r.instrument_key, r.symbol)
+    if len(staking):
+        rep.notes.append(f"{len(staking)} crypto credit(s) treated as staking: acquired at zero cost, taxed on "
+                         "disposal (your chosen treatment; HMRC usually treats staking as income when received).")
+    xin = xin.drop(index=staking.index)
+
+    # ---- corporate actions (renames, exchanges, splits, rights, stock dividends, spin-offs)
+    _corporate_actions(tx, acq, disp, rep)
+
     # ---- transfers in (quantity known from the statement; cost comes from an opening lot)
-    xfers = tx[(tx["tx_type"] == "transfer_in") & tx["instrument_key"].notna()]
+    xfers = xin
     xfer_qty = xfers.groupby("instrument_key")["quantity"].sum().to_dict() if not xfers.empty else {}
     xfer_name = {r.instrument_key: (r.symbol or r.instrument_key) for r in xfers.itertuples()} if not xfers.empty else {}
 
@@ -312,3 +341,87 @@ def workbook(rep: TaxReport, year: str) -> bytes:
         (inc.groupby("kind", as_index=False)["gbp"].sum() if not inc.empty else pd.DataFrame()).to_excel(
             xw, sheet_name="Income summary", index=False)
     return buf.getvalue()
+
+
+
+def _corporate_actions(tx: pd.DataFrame, acq: Dict[str, List[Trade]], disp: Dict[str, List[Trade]],
+                       rep: TaxReport) -> None:
+    """Apply corporate actions to the per-security acquisitions/disposals, in place.
+
+    Grouped per account and day:
+      old security out + new security in  -> rename / exchange: one continuous holding,
+                                               the old security's history moves to the new one
+      same security out and in (split)     -> net extra shares at nil cost (total cost unchanged)
+      new shares only (rights, stock dividend, spin-off) -> acquired at nil cost
+      shares out only (rights removed, reversal)          -> disposed of for nil
+    Spin-offs: HMRC normally splits the original cost between old and new shares by
+    first-day market values; here the new shares start at nil cost (flagged)."""
+    ca = tx[(tx["tx_type"] == "corporate_action") & tx["instrument_key"].notna() & tx["quantity"].notna()]
+    if ca.empty:
+        return
+    # a reversal cancels the earlier credit it undoes (same account, security and quantity)
+    drop = set()
+    for r in ca[ca["description"].astype(str).str.startswith("Reversal")].itertuples():
+        earlier = ca[(ca["account_id"] == r.account_id) & (ca["instrument_key"] == r.instrument_key)
+                     & ((ca["quantity"] - abs(r.quantity)).abs() < 1e-9)
+                     & (pd.to_datetime(ca["trade_date"]) <= pd.Timestamp(r.trade_date))
+                     & ~ca.index.isin(list(drop | {r.Index}))]
+        if not earlier.empty:
+            drop |= {r.Index, earlier.index[-1]}
+    ca = ca.drop(index=list(drop))
+    alias: Dict[str, str] = {}
+    spin_offs = set()
+    for (acct, day), g in ca.groupby(["account_id", "trade_date"]):
+        neg = [r for r in g.itertuples() if r.quantity < 0]
+        pos = [r for r in g.itertuples() if r.quantity > 0]
+        used_neg, used_pos = set(), set()
+        # split: same security out and in
+        for n in neg:
+            for p_ in pos:
+                if p_.Index not in used_pos and n.Index not in used_neg and p_.instrument_key == n.instrument_key:
+                    extra = p_.quantity + n.quantity
+                    if extra > 0:
+                        acq[p_.instrument_key].append(Trade(_d(day), extra, 0.0, "split (nil cost, total cost unchanged)"))
+                    elif extra < 0:
+                        rep.notes.append(f"{rep.names.get(p_.instrument_key, p_.instrument_key)}: share consolidation "
+                                         f"on {_d(day):%d %b %Y} — not adjusted automatically.")
+                    used_neg.add(n.Index); used_pos.add(p_.Index)
+        # rename / exchange: one old security out, one new in
+        rest_neg = [n for n in neg if n.Index not in used_neg]
+        rest_pos = [p_ for p_ in pos if p_.Index not in used_pos]
+        if len(rest_neg) == 1 and len(rest_pos) == 1:
+            alias[rest_neg[0].instrument_key] = rest_pos[0].instrument_key
+            rep.names.setdefault(rest_pos[0].instrument_key, rest_pos[0].symbol)
+            used_neg.add(rest_neg[0].Index); used_pos.add(rest_pos[0].Index)
+        for p_ in pos:
+            if p_.Index in used_pos:
+                continue
+            kind = str(p_.description).split(":")[0]
+            acq[p_.instrument_key].append(Trade(_d(day), float(p_.quantity), 0.0, f"{kind.lower()} (nil cost)"))
+            rep.names.setdefault(p_.instrument_key, p_.symbol)
+            if kind.lower().startswith("spin"):
+                spin_offs.add(rep.names.get(p_.instrument_key, p_.instrument_key))
+        for n in neg:
+            if n.Index in used_neg:
+                continue
+            disp[n.instrument_key].append(Trade(_d(day), abs(float(n.quantity)), 0.0,
+                                                f"{str(n.description).split(':')[0].lower()} (nil proceeds)"))
+    # move renamed/exchanged securities' history onto the new security
+    def final(k):
+        seen = set()
+        while k in alias and k not in seen:
+            seen.add(k); k = alias[k]
+        return k
+    for old in list(alias):
+        new = final(old)
+        if old == new:
+            continue
+        acq[new].extend(acq.pop(old, []))
+        disp[new].extend(disp.pop(old, []))
+        if old in rep.names and new not in rep.names:
+            rep.names[new] = rep.names[old]
+    if alias:
+        rep.notes.append(f"{len(alias)} rename(s)/exchange(s) of securities applied — the original cost carries over.")
+    if spin_offs:
+        rep.notes.append("Spin-offs start at nil cost: " + ", ".join(sorted(map(str, spin_offs)))
+                         + ". HMRC normally splits the original cost by first-day market values — adjust if needed.")

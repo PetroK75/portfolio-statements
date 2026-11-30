@@ -261,3 +261,76 @@ def test_options_recognised_when_closed():
     assert o["net"] == pytest.approx(75 + 300 + 107.5) and "2024/25" not in rep.option_years
     assert len(rep.options_open) == 1 and rep.options_open.iloc[0]["quantity"] == -1
     assert len(rep.options) == 5                                   # cash-flow detail (expiry has no cash)
+
+
+def test_transfer_between_own_accounts_keeps_original_cost():
+    # bought 100 in account 1 for £1,000, moved to account 2, sold there for £1,500 -> gain £500, no notes about cost
+    tx = _tx([
+        (1, "2022-09-01", "buy", "IE0000000001", 100, -1000, "GBP", "Fund", ""),
+        (1, "2023-03-14", "transfer_out", "IE0000000001", -100, 0, "GBP", "Fund", ""),
+        (2, "2023-03-14", "transfer_in", "IE0000000001", 100, 0, "GBP", "Fund", ""),
+        (2, "2024-06-01", "sell", "IE0000000001", -100, 1500, "GBP", "Fund", ""),
+    ])
+    rep = build(tx, pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), RATES)
+    assert rep.disposals[0].cost == pytest.approx(1000) and rep.disposals[0].gain == pytest.approx(500)
+    assert rep.transfers_needing_cost == []
+    assert any("between your own accounts" in n for n in rep.notes)
+
+
+# --------------------------------------------------------------- moves, staking, corporate actions
+def test_move_out_of_closed_account_carries_cost_and_hides_old_holding():
+    from core.transfers import drop_moved
+    tx = _tx([
+        (1, "2022-10-01", "buy", "CRYPTO:BTC", 1, -15000, "GBP", "BTC", ""),
+        (2, "2023-03-09", "transfer_in", "CRYPTO:BTC", 1, 0, "GBP", "BTC", "Crypto Deposit: 1 BTC"),
+        (2, "2024-06-01", "sell", "CRYPTO:BTC", -1, 50000, "GBP", "BTC", ""),
+    ])
+    # the old account's last statement (3 Apr 2023) still shows the BTC
+    pos = pd.DataFrame([{"account_id": 1, "instrument_key": "CRYPTO:BTC", "quantity": 1.0, "as_of": "2023-04-03",
+                         "description": "BTC", "symbol": "BTC"}])
+    rep = build(tx, pos, pd.DataFrame(), pd.DataFrame(), RATES)
+    assert rep.disposals[0].cost == pytest.approx(15000) and rep.transfers_needing_cost == []
+    assert drop_moved(pos, tx).empty
+
+
+def test_staking_credits_are_zero_cost():
+    tx = _tx([
+        (1, "2023-01-01", "transfer_in", "CRYPTO:SOL", 10, 0, "USD", "SOL", "Crypto Deposit: 10 SOL"),
+        (1, "2024-06-01", "sell", "CRYPTO:SOL", -10, 1000, "USD", "SOL", ""),
+    ])
+    rep = build(tx, pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), RATES)
+    assert rep.disposals[0].cost == 0 and rep.disposals[0].gain == pytest.approx(800)
+    assert rep.transfers_needing_cost == [] and any("staking" in n for n in rep.notes)
+
+
+def test_corporate_actions_rename_split_rights():
+    tx = _tx([
+        (1, "2021-05-01", "buy", "US_OLD", 100, -10000, "GBP", "Old name", ""),
+        (1, "2022-06-11", "corporate_action", "US_OLD", -100, 0, "GBP", "Old name", "Corporate Action: 100 FB"),
+        (1, "2022-06-11", "corporate_action", "US_NEW", 100, 0, "GBP", "New name", "Corporate Action: 100 META"),
+        (1, "2023-01-10", "corporate_action", "US_NEW", -100, 0, "GBP", "New name", "Split: 100 META"),
+        (1, "2023-01-10", "corporate_action", "US_NEW", 1000, 0, "GBP", "New name", "Split: 1000 META"),
+        (1, "2024-06-01", "sell", "US_NEW", -500, 8000, "GBP", "New name", ""),
+        (1, "2024-05-01", "corporate_action", "RIGHT1", 2000, 0, "GBP", "Rights", "Rights Distribution: 2000 R"),
+        (1, "2024-05-20", "sell", "RIGHT1", -2000, 0, "GBP", "Rights", "Worthless Liquidation: 2000 R"),
+    ])
+    rep = build(tx, pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), RATES)
+    d = {x.security: x for x in rep.disposals}
+    # rename carries the £10,000 cost; split makes 1,000 shares; selling 500 uses half the pool
+    assert d["US_NEW"].cost == pytest.approx(5000) and d["US_NEW"].gain == pytest.approx(3000)
+    assert d["RIGHT1"].gain == 0 and d["RIGHT1"].unmatched_qty == 0
+    assert not any("no known acquisition" in n for n in rep.notes)
+
+
+def test_reversal_cancels_earlier_stock_dividend():
+    tx = _tx([
+        (1, "2025-01-01", "buy", "US_B", 100, -1000, "GBP", "B", ""),
+        (1, "2025-09-05", "corporate_action", "US_B", 140, 0, "GBP", "B", "Stock dividend: 140 B"),
+        (1, "2025-09-15", "corporate_action", "US_B", -140, 0, "GBP", "B", "Reversal (Corporate Action): 140 B"),
+        (1, "2025-09-15", "corporate_action", "US_B", 9, 0, "GBP", "B", "Stock dividend: 9 B"),
+        (1, "2025-12-01", "sell", "US_B", -109, 2180, "GBP", "B", ""),
+    ])
+    rep = build(tx, pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), RATES)
+    d = rep.disposals[0]
+    assert d.qty == 109 and d.unmatched_qty == 0 and d.cost == pytest.approx(1000)
+    assert not any("consolidation" in n for n in rep.notes)

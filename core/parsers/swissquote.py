@@ -12,6 +12,8 @@ Quantity; Unit price; Costs; Accrued Interest; Net Amount; Balance; Currency.
   valued at live prices (statement value = last trade price until a ticker is mapped).
 - Payments in/out (Payment, Credit, Debit, Paying Services) have no counterparty:
   label them on the Payments page.
+- Excel exports with the same columns are read too. Each account is identified by
+  the month its history starts, so several Swissquote accounts stay separate.
 """
 from __future__ import annotations
 
@@ -29,15 +31,18 @@ HEADER = ["Date", "Order #", "Transaction", "Symbol", "Name", "ISIN", "Quantity"
           "Accrued Interest", "Net Amount", "Balance", "Currency"]
 
 CASH_IN = {"Payment", "Credit", "Reversal (Paying Services)"}
-CASH_OUT = {"Debit", "Paying Services", "Paying Services (Reversed)"}
+CASH_OUT = {"Debit", "Paying Services", "Paying Services (Reversed)", "Withdrawal"}
 SIMPLE = {
     "Dividend": "dividend", "Capital Gain": "dividend",
-    "Interest on deposits": "interest", "Interest on debits": "interest",
+    "Interest on deposits": "interest", "Interest on debits": "interest", "Interests": "interest",
     "Custody Fees": "fee", "Exchange fees rectif.": "fee",
     "Forex credit": "fx", "Forex debit": "fx", "Fx credit comp.": "fx", "Fx debit comp.": "fx",
+    "Forex credit (Reversed)": "fx", "Reversal (Forex credit)": "fx", "Forex debit (Reversed)": "fx",
+    "Reversal (Forex debit)": "fx",
 }
 # non-cash events that change quantities (sign as given in the file unless noted)
 QTY_EVENTS = {"Securities transfer -  In": +1, "Crypto Deposit": +1, "Crypto Withdrawal": -1, "Stock dividend": +1,
+              "Transfer out": -1, "Securities transfer - Out": -1, "Securities transfer -  Out": -1,
               "Spin off": 0, "Split": 0, "Exchange of securities": 0, "Corporate Action": 0,
               "Reversal (Corporate Action)": 0, "Rights Distribution": +1, "Worthless Liquidation": 0}
 
@@ -61,14 +66,49 @@ def _dt(v: str) -> Optional[datetime]:
     return None
 
 
+def _xlsx_rows(raw: bytes):
+    """Rows of an Excel export as strings, formatted like the CSV (dates dd-mm-yyyy HH:MM:SS)."""
+    import openpyxl
+    wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+    out = []
+    for r in wb.worksheets[0].iter_rows(values_only=True):
+        cells = []
+        for v in r:
+            if isinstance(v, datetime):
+                cells.append(v.strftime("%d-%m-%Y %H:%M:%S"))
+            elif isinstance(v, date):
+                cells.append(v.strftime("%d-%m-%Y"))
+            elif v is None:
+                cells.append("")
+            else:
+                cells.append(str(v))
+        out.append(cells)
+    return out
+
+
+def _is_header(cells) -> bool:
+    return "".join(c.replace(" ", "").lower() for c in cells[:7]).startswith("dateorder#transactionsymbolnameisinquantity")
+
+
 def sniff(raw: bytes, file_name: str = "") -> bool:
-    head = raw[:400].decode("utf-8-sig", errors="replace").splitlines()[0] if raw else ""
+    if not raw:
+        return False
+    if raw[:2] == b"PK":
+        try:
+            rows = _xlsx_rows(raw)
+            return bool(rows) and _is_header(rows[0])
+        except Exception:
+            return False
+    head = raw[:400].decode("utf-8-sig", errors="replace").splitlines()[0]
     return head.replace(" ", "").lower().startswith("date;order#;transaction;symbol;name;isin;quantity")
 
 
 def parse(raw: bytes, file_name: str = "") -> ParsedStatement:
-    text = raw.decode("utf-8-sig", errors="replace")
-    rows = list(csv.reader(io.StringIO(text), delimiter=";"))
+    if raw[:2] == b"PK":
+        rows = _xlsx_rows(raw)
+    else:
+        text = raw.decode("utf-8-sig", errors="replace")
+        rows = list(csv.reader(io.StringIO(text), delimiter=";"))
     hdr = [h.strip() for h in rows[0]]
     ix = {h: i for i, h in enumerate(hdr)}
     missing = [h for h in HEADER if h not in ix]
@@ -149,13 +189,15 @@ def parse(raw: bytes, file_name: str = "") -> ParsedStatement:
         elif t in QTY_EVENTS and key:
             sign = QTY_EVENTS[t]
             dq = abs(q) * sign if sign else q            # signed as given for splits/exchanges/etc.
-            if t == "Worthless Liquidation":
-                dq = -abs(q)
+            if t in ("Worthless Liquidation", "Reversal (Corporate Action)"):
+                dq = -abs(q)                             # a reversal undoes the earlier credit
             qty[key] += dq
             if dq > 0 and t != "Split":
                 no_cost.add(key)
             kind = {"Securities transfer -  In": "transfer_in", "Crypto Deposit": "transfer_in",
-                    "Crypto Withdrawal": "transfer_out"}.get(t, "corporate_action")
+                    "Crypto Withdrawal": "transfer_out", "Transfer out": "transfer_out",
+                    "Securities transfer - Out": "transfer_out",
+                    "Securities transfer -  Out": "transfer_out"}.get(t, "corporate_action")
             if t == "Worthless Liquidation":
                 kind = "sell"                            # disposal for nil proceeds
             txs.append(Transaction(d, kind, ccy, 0.0, instrument_key=key, symbol=name or sym,
@@ -202,7 +244,8 @@ def parse(raw: bytes, file_name: str = "") -> ParsedStatement:
     dmin = recs[0][0].date() if recs else None
     dmax = recs[-1][0].date() if recs else date.today()
     return ParsedStatement(
-        bank=BANK, account_ref="Swissquote", base_currency="CHF", period_start=dmin, period_end=dmax,
+        bank=BANK, account_ref=f"Swissquote from {dmin:%Y-%m}" if dmin else "Swissquote",
+        base_currency="CHF", period_start=dmin, period_end=dmax,
         positions=positions, cash=[CashBalance(c, v) for c, v in sorted(last_balance.items())],
         transactions=txs, checks=checks, warnings=warnings,
     )

@@ -12,6 +12,9 @@ st.title("Portfolio")
 
 eng = engine()
 pos = db.current_positions(eng)
+# holdings that later moved to another of your accounts (e.g. out of a closed account) aren't counted twice
+from core.transfers import drop_moved  # noqa: E402
+pos = drop_moved(pos, db.all_transactions(eng))
 cash = db.current_cash(eng)
 manual = db.read_table(eng, db.manual_items)
 tmap = db.read_table(eng, db.ticker_map)
