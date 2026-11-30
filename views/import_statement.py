@@ -68,10 +68,8 @@ if up is not None and _is_lots_file(up.getvalue()):
                         disabled=["lot_date", "gbp_cost", "basis", "description"])
     if st.button("Save opening lots", type="primary"):
         existing = db.read_table(engine(), db.opening_lots)
-        if not existing.empty:   # replace lots with the same description and date
-            keep = ~existing.set_index(["description", "lot_date"]).index.isin(
-                list(zip(ed["description"], ed["lot_date"])))
-            existing = existing[keep]
+        if not existing.empty:   # a re-imported file replaces lots with the same description
+            existing = existing[~existing["description"].isin(set(ed["description"]))]
         db.replace_rows(engine(), db.opening_lots, pd.concat([existing, ed], ignore_index=True))
         st.success(f"Saved {len(ed)} opening lot(s). The Tax (UK) tab now uses them.")
     st.stop()
