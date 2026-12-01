@@ -1,0 +1,113 @@
+"""IBKR Activity Statement (PDF) parser — made-up layouts."""
+import pytest
+
+from core.parsers import ibkr_pdf as ip
+from core.parsers.ibkr_pdf import Word
+
+LINES = """Activity Statement
+April 6, 2024 - April 5, 2025
+Account Information
+Account U0000000
+Base Currency GBP
+Net Asset Value
+Total Long Short Total Change
+Cash 100.00 1,500.00 0.00 1,500.00 1,400.00
+Stock 0.00 12,000.00 0.00 12,000.00 12,000.00
+Interest Accruals 0.00 5.00 0.00 5.00 5.00
+Total 100.00 13,505.00 0.00 13,505.00 13,405.00
+Cash Report
+Total Securities Futures
+Base Currency Summary
+Starting Cash 100.00 100.00 0.00
+Deposits 20,000.00 20,000.00 0.00
+Dividends 50.00 50.00 0.00
+Cash Report
+Trades (Purchase) -18,650.00 -18,650.00 0.00
+Ending Cash 1,500.00 1,500.00 0.00
+Open Positions
+Symbol Quantity Mult Cost Price Cost Basis Close Price Value Unrealized P/L Unrealized P/L % Code
+Stocks
+GBP
+ACME 1,000 1 9.32 9,320.00 10.00 10,000.00 680.00 7.30
+WIDG 200 1 16.65 3,330.00 10.00 2,000.00 -1,330.00 -39.94
+Total 12,650.00 12,000.00 -650.00
+Trades
+Symbol Date/Time Quantity T. Price C. Price Proceeds Comm/Fee Basis Realized P/L Realized P/L % MTM P/L Code
+Stocks
+GBP
+2024-05-01,
+ACME 1,000 9.30 9.30 -9,300.00 -20.00 9,320.00 0.00 0.00 0.00 O
+10:00:00
+Trades
+2024-06-03,
+WIDG 200 16.60 16.60 -3,320.00 -10.00 3,330.00 0.00 0.00 0.00 O
+11:00:00
+Total -12,620.00 -30.00 12,650.00 0.00 0.00
+Dividends
+Date Description Amount
+GBP
+ACME(GB0000000001) Cash Dividend GBP 0.05 per Share
+2024-09-15 50.00
+(Ordinary Dividend)
+Total 50.00
+Interest
+GBP
+2024-10-03 GBP Credit Interest for Sep-2024 0.00
+Deposits & Withdrawals
+Date Description Amount
+GBP
+2024-04-10 Electronic Fund Transfer 20,000.00
+Total 20,000.00
+Financial Instrument Information
+Symbol Description Conid Security ID Listing Exch Multiplier Type Code
+Stocks
+ACME ACME PLC 12345678 GB0000000001 LSE 1 COMMON
+WIDGET HOLDINGS
+WIDG, WDG 23456789 GB0000000002 LSE 1 COMMON""".splitlines()
+
+
+@pytest.fixture
+def st():
+    return ip.parse_lines(LINES)
+
+
+def test_header(st):
+    assert st.account_ref == "U0000000" and st.base_currency == "GBP"
+    assert str(st.period_start) == "2024-04-06" and str(st.period_end) == "2025-04-05"
+
+
+def test_positions_with_isin_including_wrapped_row(st):
+    by = {p.symbol: p for p in st.positions}
+    assert by["ACME"].instrument_key == "GB0000000001" and by["ACME"].quantity == 1000
+    assert by["WIDG"].instrument_key == "GB0000000002"          # 'WIDG,' row, description on the line above
+    assert by["WIDG"].cost_basis == 3330 and by["WIDG"].market_value == 2000
+
+
+def test_trades_across_page_break(st):
+    buys = [t for t in st.transactions if t.tx_type == "buy"]
+    assert len(buys) == 2 and buys[1].instrument_key == "GB0000000002" and buys[1].amount == pytest.approx(-3330)
+
+
+def test_dividend_and_deposit(st):
+    div = next(t for t in st.transactions if t.tx_type == "dividend")
+    assert div.amount == 50 and div.instrument_key == "GB0000000001"
+    assert any(t.tx_type == "deposit" and t.amount == 20000 for t in st.transactions)
+
+
+def test_checks(st):
+    status = {c.name: c.status for c in st.checks}
+    assert status["Holdings value (GBP)"] == "ok"
+    assert status["Net asset value (GBP)"] == "ok"               # 12,000 + 1,500 + 5
+    assert status["Deposits & withdrawals vs Cash Report (GBP)"] == "ok"
+    assert status["Dividends vs Cash Report (GBP)"] == "ok"
+    assert st.all_checks_ok
+
+
+def test_two_column_page_is_split():
+    def w(text, x, top):
+        return Word(text, x, x + 5 * len(text), top)
+    words = [w("Dividends", 30, 10), w("Interest", 400, 10),
+             w("2024-09-15", 30, 30), w("50.00", 200, 30), w("2024-10-03", 400, 30), w("GBP", 470, 30),
+             w("Credit", 500, 30), w("Interest", 540, 30), w("12.00", 600, 30)]
+    lines = ip.stream([words])
+    assert lines == ["Dividends", "2024-09-15 50.00", "Interest", "2024-10-03 GBP Credit Interest 12.00"]

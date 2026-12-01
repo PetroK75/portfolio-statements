@@ -31,7 +31,8 @@ def test_live_statement_pence_fx_and_override():
         "GBPEUR=X": [1.15, 1.20, 1.20],
         "USDEUR=X": [0.90, 0.92, 0.92],
     }, index=IDX)
-    v = value_positions(_pos(), tmap, ovr, "EUR", closes, {"EXS1.DE": "EUR", "SLXX.L": "GBp"}).set_index("symbol")
+    v = value_positions(_pos(), tmap, ovr, "EUR", closes, {"EXS1.DE": "EUR", "SLXX.L": "GBp"},
+                        today=pd.Timestamp("2026-11-27")).set_index("symbol")
     assert v.loc["EXS1", "value"] == 18000 and v.loc["EXS1", "day_change"] == 500
     assert v.loc["EXS1", "mtd_change"] == 2000 and v.loc["EXS1", "unrealised"] == 3000
     assert np.isclose(v.loc["SLXX", "value"], 10 * 120 * 1.20)          # pence → GBP → EUR
