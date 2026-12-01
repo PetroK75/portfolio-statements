@@ -3,9 +3,70 @@ from __future__ import annotations
 
 from typing import Callable, List, Optional
 
+import re
+
 import pandas as pd
 
-CATEGORIES = ["own transfer", "income", "spending", "tax", "gift", "other"]
+CATEGORIES = ["own transfer", "income", "spending", "illiquid investment", "tax", "gift", "other"]
+ILLIQUID = "illiquid investment"
+# counterparties that are private-fund vehicles (capital calls / distributions): feeder funds and
+# Luxembourg special limited partnerships (SCSp). Any other payment can be set to this category by hand.
+ILLIQUID_NAMES = re.compile(r"\b(feeder|scsp)\b", re.I)
+NO_NAME = "counterparty not given"
+
+
+def _blank(v) -> bool:
+    return v is None or (isinstance(v, float) and pd.isna(v)) or not str(v).strip()
+
+
+def with_defaults(p: pd.DataFrame) -> pd.DataFrame:
+    """Fill labels the statement already gives, without saving them:
+    - card expenses: label = merchant, category = spending
+    - payments where the bank names the counterparty (description 'Debit: <name>'):
+      label = that name; private-fund vehicles (feeder / SCSp) -> illiquid investment
+    Your own saved labels always win. Adds 'auto' (True where a default was used)."""
+    if p.empty:
+        out = p.copy()
+        out["auto"] = pd.Series(dtype=bool)
+        return out
+    out = p.copy()
+    auto = []
+    labels, cats = list(out["label"]), list(out["category"])
+    for i, r in enumerate(out.itertuples()):
+        desc = str(r.description or "")
+        lab, cat, used = labels[i], cats[i], False
+        name = None
+        if r.tx_type == "expense":
+            name = desc.split(": ", 1)[1] if desc.startswith("Card: ") else desc
+            if _blank(cat):
+                cat, used = "spending", True
+        elif ": " in desc and NO_NAME not in desc and getattr(r, "bank", None) == "SQ":
+            name = desc.split(": ", 1)[1].strip()
+        if name and ILLIQUID_NAMES.search(name) and _blank(cat):
+            cat, used = ILLIQUID, True
+        if name and _blank(lab):
+            lab, used = name, True
+        labels[i], cats[i] = lab, cat
+        auto.append(used)
+    out["label"], out["category"], out["auto"] = labels, cats, auto
+    return out
+
+
+def illiquid_holdings(p: pd.DataFrame) -> list:
+    """One illiquid holding per fund (label, case-insensitive) and currency from payments
+    categorised as illiquid investments: cost = paid in minus distributions received."""
+    if p.empty:
+        return []
+    x = p[p["category"] == ILLIQUID]
+    if x.empty:
+        return []
+    x = x.assign(key=x["label"].astype(str).str.strip().str.upper())
+    out = []
+    for (k, ccy), g in x.groupby(["key", "currency"]):
+        g = g.sort_values("trade_date")
+        out.append({"label": str(g["label"].iloc[0]).strip(), "currency": ccy, "cost": -float(g["amount"].sum()),
+                    "last_date": pd.Timestamp(g["trade_date"].iloc[-1]).date(), "payments": len(g)})
+    return out
 
 
 def suggest_pairs(p: pd.DataFrame, days: int = 5, tolerance: float = 0.01, fx_tolerance: float = 0.02,
@@ -20,7 +81,8 @@ def suggest_pairs(p: pd.DataFrame, days: int = 5, tolerance: float = 0.01, fx_to
     payments without a label are considered."""
     if p.empty:
         return []
-    free = p[p["label"].isna() | (p["label"].astype(str).str.strip() == "")]
+    free = p[(p["label"].isna() | (p["label"].astype(str).str.strip() == ""))
+             & (p["tx_type"] != "expense" if "tx_type" in p else True)]
     outs = free[free["amount"] < 0]
     ins = free[free["amount"] > 0]
     cands = []

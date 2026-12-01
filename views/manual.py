@@ -13,6 +13,9 @@ from core.state import engine
 st.title("Other cash & illiquid holdings")
 eng = engine()
 
+# payments to illiquid funds (private-equity feeders) are kept as illiquid holdings
+from core.payments import illiquid_holdings, with_defaults  # noqa: E402
+db.sync_illiquid(eng, illiquid_holdings(with_defaults(db.payments(eng))))
 df = db.read_table(eng, db.manual_items)
 if df.empty:
     df = pd.DataFrame(columns=[c.name for c in db.manual_items.columns])

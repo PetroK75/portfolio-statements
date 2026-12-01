@@ -23,7 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timezone
-from typing import Optional
+from typing import List, Optional
 
 import pandas as pd
 from sqlalchemy import (
@@ -526,7 +526,7 @@ def set_wrapper(engine: Engine, account_id: int, wrapper: str) -> None:
 
 
 def payments(engine: Engine) -> pd.DataFrame:
-    """Deposits and withdrawals across all accounts, with any saved label."""
+    """Deposits, withdrawals and card expenses across all accounts, with any saved label."""
     with engine.connect() as conn:
         q = (select(transactions.c.id, transactions.c.account_id, transactions.c.fingerprint,
                     transactions.c.trade_date, transactions.c.tx_type, transactions.c.currency, transactions.c.amount,
@@ -535,9 +535,36 @@ def payments(engine: Engine) -> pd.DataFrame:
              .join(accounts, transactions.c.account_id == accounts.c.id)
              .outerjoin(tx_labels, and_(tx_labels.c.account_id == transactions.c.account_id,
                                         tx_labels.c.fingerprint == transactions.c.fingerprint))
-             .where(transactions.c.tx_type.in_(["deposit", "withdrawal"]))
+             .where(transactions.c.tx_type.in_(["deposit", "withdrawal", "expense"]))
              .order_by(transactions.c.trade_date.desc()))
         return pd.read_sql(q, conn)
+
+
+def sync_illiquid(engine: Engine, items: List[dict]) -> int:
+    """Keep 'illiquid' rows in manual_items in step with payments categorised as illiquid
+    investments (e.g. private-equity capital calls). items: label, currency, cost, last_date.
+    New rows start valued at cost. Later, the cost follows the payments; the value follows
+    too unless you've entered a valuation of your own (value != previous cost). Returns rows changed."""
+    n = 0
+    with engine.begin() as conn:
+        for it in items:
+            w = and_(manual_items.c.kind == "illiquid", manual_items.c.label == it["label"],
+                     manual_items.c.currency == it["currency"])
+            row = conn.execute(select(manual_items).where(w)).mappings().first()
+            cost = round(float(it["cost"]), 2)
+            if row is None:
+                conn.execute(insert(manual_items).values(
+                    kind="illiquid", label=it["label"], holder="from payments", currency=it["currency"],
+                    value=cost, cost_basis=cost, valued_on=it.get("last_date"), active=True,
+                    notes="Cost = paid in minus distributions (from payments). Enter the value when you get a valuation."))
+                n += 1
+            elif row["cost_basis"] is None or abs(row["cost_basis"] - cost) > 0.005:
+                vals = {"cost_basis": cost}
+                if row["cost_basis"] is None or abs((row["value"] or 0) - row["cost_basis"]) < 0.005:
+                    vals.update(value=cost, valued_on=it.get("last_date"))
+                conn.execute(update(manual_items).where(w).values(**vals))
+                n += 1
+    return n
 
 
 def save_label(engine: Engine, account_id: int, fingerprint: str, label: Optional[str], category: Optional[str]) -> None:

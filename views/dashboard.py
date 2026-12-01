@@ -17,6 +17,9 @@ pos = db.current_positions(eng)
 from core.transfers import drop_moved  # noqa: E402
 pos = drop_moved(pos, db.all_transactions(eng))
 cash = db.current_cash(eng)
+# payments to illiquid funds (private-equity feeders) are kept as illiquid holdings
+from core.payments import illiquid_holdings, with_defaults  # noqa: E402
+db.sync_illiquid(eng, illiquid_holdings(with_defaults(db.payments(eng))))
 manual = db.read_table(eng, db.manual_items)
 tmap = db.read_table(eng, db.ticker_map)
 ovr = db.read_table(eng, db.overrides)

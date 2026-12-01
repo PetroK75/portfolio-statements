@@ -95,3 +95,63 @@ def test_suggest_pairs_across_currencies():
     pairs = suggest_pairs(p, to_gbp=lambda a, c, d: to_gbp(a, c, d, rates))
     assert len(pairs) == 1 and pairs[0]["in_id"] == 2 and pairs[0]["conversion"] == "GBP → EUR"
     assert suggest_pairs(p) == []                                   # without rates, no cross-currency match
+
+
+SPEND = """Date;Order #;Transaction;Symbol;Name;ISIN;Quantity;Unit price;Costs;Accrued Interest;Net Amount;Balance;Currency
+20-03-2025 10:00:00;7000012;Payment;;;;1;0;0;0;300.0;141950.0;USD
+15-03-2025 10:00:00;7000011;Payment;;Example Feeder Z1 SCSP;;1;0;0;0;1000.0;141650.0;USD
+10-03-2025 10:00:00;7000010;Debit;;Example Feeder Z1 Scsp;;1;0;0;0;-5000.0;140650.0;USD
+05-03-2025 10:00:00;7000009;Debit;;Example Builders Ltd;;1;0;0;0;-2000.0;145650.0;USD
+01-03-2025 10:00:00;7000008;Redemption;EXNT;EXAMPLE NOTE;US0000000099;1;100000;0;0;100000.0;147650.0;USD
+01-03-2025 10:00:00;7000008;Redemption;EXNT;EXAMPLE NOTE;US0000000099;-4000;25;0;0;-;-;USD
+31-01-2025 10:00:00;7000007;Coupon;EXNT;EXAMPLE NOTE;US0000000099;1;2000;0;0;2000.0;47650.0;USD
+10-12-2024 10:00:00;7000006;Reversal (Securities transfer -  In);EXNT;EXAMPLE NOTE;US0000000099;4000;25.5;0;0;-;-;USD
+15-11-2024 10:00:00;7000005;Securities transfer -  In;EXNT;EXAMPLE NOTE;US0000000099;4000;25.7;0;0;-;-;USD
+01-11-2024 10:00:00;7000004;Securities transfer -  In;EXNT;EXAMPLE NOTE;US0000000099;4000;25.5;0;0;-;-;USD
+05-10-2024 10:00:00;7000003;Card subscription fee;;;;1;0;0;0;-30.0;45650.0;USD
+04-10-2024 10:00:00;7000002;Transaction card;;Example Cafe;;1;0;0;0;-20.0;45680.0;USD
+01-10-2024 10:00:00;7000001;Payment;;;;1;0;0;0;45700.0;45700.0;USD
+"""
+
+
+def test_card_spending_named_payments_and_bond_events():
+    st = swissquote.parse(SPEND.encode())
+    assert st.all_checks_ok and not [w for w in st.warnings if "Unrecognised" in w]
+    tx = st.transactions
+    assert sorted(t.description for t in tx if t.tx_type == "expense") == ["Card subscription fee", "Card: Example Cafe"]
+    assert any(t.description == "Debit: Example Builders Ltd" for t in tx)
+    # the reversal cancels the transfer with the same price (1 Nov), leaving the 15 Nov one
+    tin = [t for t in tx if t.tx_type == "transfer_in"]
+    assert len(tin) == 1 and str(tin[0].trade_date) == "2024-11-15"
+    red = next(t for t in tx if t.tx_type == "sell")
+    assert red.quantity == -4000 and red.amount == 100000
+    assert next(t for t in tx if t.tx_type == "interest").amount == 2000
+    assert not st.positions
+
+
+def test_payment_defaults_and_illiquid_holdings(tmp_path):
+    from core.payments import illiquid_holdings, with_defaults
+    eng = db.make_engine(f"sqlite:///{tmp_path/'t.db'}")
+    db.save_statement(eng, swissquote.parse(SPEND.encode()), "s.csv", "c" * 64, swissquote.NAME)
+    p = with_defaults(db.payments(eng))
+    card = p[p.tx_type == "expense"]
+    assert len(card) == 2 and (card.category == "spending").all() and "Example Cafe" in set(card.label)
+    named = p[p.description == "Debit: Example Builders Ltd"].iloc[0]
+    assert named.label == "Example Builders Ltd" and named.auto
+    todo = p[(p.tx_type != "expense") & p.label.isna()]
+    assert len(todo) == 2                                  # the two payments with no name
+    ill = illiquid_holdings(p)
+    assert len(ill) == 1 and ill[0]["cost"] == 4000 and ill[0]["payments"] == 2   # 5,000 in, 1,000 back
+    assert db.sync_illiquid(eng, ill) == 1
+    m = db.read_table(eng, db.manual_items).iloc[0]
+    assert m.kind == "illiquid" and m.value == 4000 and m.cost_basis == 4000
+    # a valuation you enter is kept when the cost moves; an untouched value follows the cost
+    with eng.begin() as c:
+        c.execute(db.manual_items.update().values(value=4500))
+    db.sync_illiquid(eng, [dict(ill[0], cost=6000)])
+    m = db.read_table(eng, db.manual_items).iloc[0]
+    assert m.value == 4500 and m.cost_basis == 6000
+    # your own saved label wins over the statement's name
+    db.save_label(eng, int(named.account_id), named.fingerprint, "House works", "spending")
+    p2 = with_defaults(db.payments(eng))
+    assert p2[p2.fingerprint == named.fingerprint].iloc[0].label == "House works"

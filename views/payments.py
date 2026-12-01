@@ -7,23 +7,38 @@ import streamlit as st
 
 from core import db, prices
 from core.tax import to_gbp
-from core.payments import CATEGORIES, suggest_pairs
+from core.payments import CATEGORIES, ILLIQUID, illiquid_holdings, suggest_pairs, with_defaults
+from core.ui import table
 from core.state import engine
 
 st.title("Payments")
-st.caption("Deposits and withdrawals from all accounts. Add who paid / who was paid and a category. "
-           "Labels stay with the transaction even if you re-import the statement.")
+st.caption("Deposits, withdrawals and card spending from all accounts. Add who paid / who was paid and a category. "
+           "Labels stay with the transaction even if you re-import the statement. Where the statement names the "
+           "counterparty (or the merchant, for card spending) that name is used until you change it.")
 eng = engine()
-p = db.payments(eng)
-if p.empty:
+p_all = with_defaults(db.payments(eng))
+if p_all.empty:
     st.info("No payments yet. Import a statement first.")
     st.stop()
+# payments to illiquid funds (private-equity feeders) become holdings on the Other holdings page
+db.sync_illiquid(eng, illiquid_holdings(p_all))
+cards = p_all[p_all["tx_type"] == "expense"]
+p = p_all[p_all["tx_type"] != "expense"]
 
 unlabelled = p["label"].isna() | (p["label"].astype(str).str.strip() == "")
-c1, c2, c3 = st.columns(3)
-c1.metric("Payments", len(p))
-c2.metric("Not yet labelled", int(unlabelled.sum()))
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Payments in / out", len(p))
+c2.metric("To do: not yet labelled", int(unlabelled.sum()))
 c3.metric("Labelled", int((~unlabelled).sum()))
+c4.metric("Card expenses", len(cards))
+
+ill = illiquid_holdings(p_all)
+if ill:
+    with st.expander(f"Illiquid investments from payments ({len(ill)})"):
+        st.caption(f"Payments categorised '{ILLIQUID}': cost = paid in minus distributions. Each appears on the "
+                   "Other holdings page (valued at cost until you enter a valuation there).")
+        table(pd.DataFrame(ill).rename(columns={"label": "fund", "cost": "net paid in", "last_date": "last payment"}),
+              whole=["payments"])
 
 # ------------------------------------------------------------- own-transfer suggestions
 ccys = tuple(sorted(set(p["currency"].dropna()) - {"GBP"}))
@@ -56,14 +71,25 @@ if pairs:
         st.success(f"Labelled {n} pair(s).")
         st.rerun()
 
+# ------------------------------------------------------------- card spending
+if not cards.empty:
+    with st.expander(f"Card spending by month ({len(cards)} card payments, category: spending)"):
+        m = cards.assign(month=pd.to_datetime(cards["trade_date"]).dt.to_period("M").astype(str))
+        piv = m.pivot_table(index="month", columns="currency", values="amount", aggfunc="sum", fill_value=0)
+        piv = (-piv).sort_index(ascending=False).reset_index()
+        table(piv, whole=[c for c in piv.columns if c != "month"])
+
 # ------------------------------------------------------------- all payments
-st.markdown("#### All payments")
-show_all = st.toggle("Show labelled ones too", value=False)
-view = p if show_all else p[unlabelled]
+st.markdown("#### To do: payments to label" )
+t1, t2 = st.columns(2)
+show_all = t1.toggle("Show labelled ones too", value=False)
+show_cards = t2.toggle("Include card expenses", value=False)
+base = p_all if show_cards else p
+view = base if show_all else base[base["label"].isna() | (base["label"].astype(str).str.strip() == "")]
 if view.empty:
     st.success("Everything is labelled.")
     st.stop()
-known_labels = sorted({str(x) for x in p["label"].dropna() if str(x).strip()})
+known_labels = sorted({str(x) for x in p[~p["auto"]]["label"].dropna() if str(x).strip()})
 if known_labels:
     st.caption("Labels used before: " + "; ".join(known_labels[:20]))
 grid = view[["id", "account_id", "fingerprint", "trade_date", "bank", "account_ref", "currency", "amount",
@@ -87,7 +113,9 @@ if st.button("Save labels", type="primary"):
         cat = r.category if isinstance(r.category, str) and r.category else None
         if (lab or None) != (old["label"] if isinstance(old["label"], str) else None) or \
            (cat or None) != (old["category"] if isinstance(old["category"], str) else None):
+            # (a changed row saves both fields, so a statement default you keep is stored with it)
             db.save_label(eng, int(r.account_id), r.fingerprint, lab, cat)
             n += 1
     st.success(f"Saved {n} label(s).")
     st.rerun()
+

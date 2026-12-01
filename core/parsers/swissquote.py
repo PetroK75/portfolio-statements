@@ -10,8 +10,12 @@ Quantity; Unit price; Costs; Accrued Interest; Net Amount; Balance; Currency.
   signed for corporate actions (e.g. a split removes old and adds new shares).
 - The export has no holdings valuation: holdings are rebuilt from quantities and
   valued at live prices (statement value = last trade price until a ticker is mapped).
-- Payments in/out (Payment, Credit, Debit, Paying Services) have no counterparty:
-  label them on the Payments page.
+- Payments in/out (Payment, Credit, Debit, Paying Services): the counterparty is in
+  'Name' when Swissquote gives one; the rest are labelled on the Payments page.
+- Card spending ('Transaction card', 'Card subscription fee') is booked as 'expense'
+  (merchant in 'Name').
+- Bond events: 'Coupon' is interest; 'Redemption' comes as two rows (shares removed,
+  cash paid) and is booked as one disposal.
 - Excel exports with the same columns are read too. Each account is identified by
   the month its history starts, so several Swissquote accounts stay separate.
 """
@@ -35,11 +39,12 @@ CASH_OUT = {"Debit", "Paying Services", "Paying Services (Reversed)", "Withdrawa
 SIMPLE = {
     "Dividend": "dividend", "Capital Gain": "dividend",
     "Interest on deposits": "interest", "Interest on debits": "interest", "Interests": "interest",
-    "Custody Fees": "fee", "Exchange fees rectif.": "fee",
+    "Custody Fees": "fee", "Exchange fees rectif.": "fee", "Charges for securities": "fee",
     "Forex credit": "fx", "Forex debit": "fx", "Fx credit comp.": "fx", "Fx debit comp.": "fx",
     "Forex credit (Reversed)": "fx", "Reversal (Forex credit)": "fx", "Forex debit (Reversed)": "fx",
     "Reversal (Forex debit)": "fx",
 }
+CARD = {"Transaction card", "Card subscription fee", "Reversal (Transaction card)", "Transaction card (Reversed)"}
 # non-cash events that change quantities (sign as given in the file unless noted)
 QTY_EVENTS = {"Securities transfer -  In": +1, "Crypto Deposit": +1, "Crypto Withdrawal": -1, "Stock dividend": +1,
               "Transfer out": -1, "Securities transfer - Out": -1, "Securities transfer -  Out": -1,
@@ -138,6 +143,7 @@ def parse(raw: bytes, file_name: str = "") -> ParsedStatement:
     cash_sum: Dict[str, float] = defaultdict(float)
     last_balance: Dict[str, float] = {}
     no_cost = set()
+    redemptions: Dict[tuple, dict] = {}     # (key, date) -> shares removed / cash paid
 
     for dt, n, r in recs:
         t = g(r, "Transaction")
@@ -190,6 +196,35 @@ def parse(raw: bytes, file_name: str = "") -> ParsedStatement:
                 txs.append(Transaction(d, "withholding_tax", ccy, wht, instrument_key=key, symbol=name or sym or None,
                                        description="Foreign tax withheld" + (f": {name}" if name else ""),
                                        external_id=ext + ":wht"))
+        elif t in CARD:
+            txs.append(Transaction(d, "expense", ccy, net or 0.0,
+                                   description=(f"Card: {name}" if name else t) if t != "Card subscription fee" else t,
+                                   external_id=ext))
+        elif t == "Coupon" and key:
+            txs.append(Transaction(d, "interest", ccy, net or 0.0, instrument_key=key, symbol=name or sym or None,
+                                   description=f"Coupon: {name or sym}", external_id=ext))
+        elif t == "Redemption" and key:
+            red = redemptions.setdefault((key, d), {"q": 0.0, "net": 0.0, "ext": ext, "ccy": ccy,
+                                                    "sym": sym, "name": name})
+            if net is None and q < 0:
+                red["q"] += -q
+                if qty[key] > 0:
+                    cost[key] -= cost[key] * min(-q, qty[key]) / qty[key]
+                qty[key] += q
+            else:
+                red["net"] += net or 0.0
+        elif t.startswith("Reversal (Securities transfer") and key:
+            # cancels an earlier transfer of the same quantity: drop it rather than book two moves
+            same = [x for x in txs if x.instrument_key == key and x.tx_type in ("transfer_in", "transfer_out")
+                    and abs(abs(x.quantity or 0) - abs(q)) < 1e-9]
+            # the one with the same unit price if given, else the latest
+            prior = next((x for x in reversed(same) if price and x.price and abs(x.price - price) < 1e-6),
+                         same[-1] if same else None)
+            if prior is not None:
+                txs.remove(prior)
+                qty[key] -= prior.quantity
+            else:
+                warnings.append(f"'{t}' on {d}: no earlier transfer of {abs(q):g} {sym} to cancel.")
         elif t in SIMPLE:
             txs.append(Transaction(d, SIMPLE[t], ccy, net or 0.0, instrument_key=key if SIMPLE[t] == "dividend" else None,
                                    symbol=name or sym or None, description=f"{t}" + (f": {name}" if name else ""),
@@ -197,7 +232,8 @@ def parse(raw: bytes, file_name: str = "") -> ParsedStatement:
         elif t in CASH_IN or t in CASH_OUT:
             amt = net or 0.0
             txs.append(Transaction(d, "deposit" if amt > 0 else "withdrawal", ccy, amt,
-                                   description=f"{t} (counterparty not given — label it on the Payments page)",
+                                   description=(f"{t}: {name}" if name else
+                                                f"{t} (counterparty not given — label it on the Payments page)"),
                                    external_id=ext))
         elif t in QTY_EVENTS and key:
             sign = QTY_EVENTS[t]
@@ -214,11 +250,17 @@ def parse(raw: bytes, file_name: str = "") -> ParsedStatement:
             if t == "Worthless Liquidation":
                 kind = "sell"                            # disposal for nil proceeds
             txs.append(Transaction(d, kind, ccy, 0.0, instrument_key=key, symbol=name or sym,
-                                   description=f"{t}: {abs(q):g} {sym}", quantity=dq, external_id=ext))
+                                   description=f"{t}: {abs(q):g} {sym}", quantity=dq, price=price, external_id=ext))
         else:
             if net:
                 txs.append(Transaction(d, "other", ccy, net, symbol=name or sym or None, description=t, external_id=ext))
             warnings.append(f"Unrecognised transaction type '{t}' on {d}.")
+
+    for (key, d), red in redemptions.items():
+        txs.append(Transaction(d, "sell", red["ccy"], red["net"], instrument_key=key, symbol=red["name"] or red["sym"],
+                               description=f"Redemption {red['q']:g} {red['sym']}", quantity=-red["q"],
+                               price=(red["net"] / red["q"]) if red["q"] else None, external_id=red["ext"]))
+    txs.sort(key=lambda x: x.trade_date)
 
     # ---- holdings rebuilt from quantities
     positions: List[Position] = []
