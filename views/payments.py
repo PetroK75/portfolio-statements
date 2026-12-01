@@ -34,7 +34,7 @@ if pairs:
                          "amount": round(x["amount"], 2), "days apart": x["days_apart"]} for x in pairs])
     ed = st.data_editor(sdf, hide_index=True, width="stretch", key="pairs_ed",
                         disabled=[c for c in sdf.columns if c != "accept"],
-                        column_config={"amount": st.column_config.NumberColumn(format="%.2f")})
+                        column_config={"amount": st.column_config.NumberColumn(format="accounting")})
     if st.button("Accept ticked pairs as own transfers", type="primary"):
         n = 0
         for row, x in zip(ed.itertuples(), pairs):
@@ -63,7 +63,7 @@ ed = st.data_editor(
     column_order=["trade_date", "bank", "account_ref", "currency", "amount", "label", "category"],
     column_config={
         "trade_date": st.column_config.DateColumn("date"),
-        "amount": st.column_config.NumberColumn(format="%.2f"),
+        "amount": st.column_config.NumberColumn(format="accounting"),
         "label": st.column_config.TextColumn("who / what", help="e.g. 'from HSBC current account', 'school fees'"),
         "category": st.column_config.SelectboxColumn(options=CATEGORIES),
     })

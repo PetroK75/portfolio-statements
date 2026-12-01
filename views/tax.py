@@ -227,7 +227,7 @@ with st.expander("⚙️  Settings: accounts and opening lots"):
                                                                format_func=lambda k: str(known.get(k, k))),
             "basis": st.column_config.SelectboxColumn(options=["rebased", "purchased"], required=True),
             "lot_date": st.column_config.DateColumn("date", required=True),
-            "gbp_cost": st.column_config.NumberColumn("GBP cost", format="%.2f", required=True),
+            "gbp_cost": st.column_config.NumberColumn("GBP cost", format="accounting", required=True),
         })
     if st.button("Save opening lots"):
         db.replace_rows(eng, db.opening_lots, lots_ed)

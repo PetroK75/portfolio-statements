@@ -104,7 +104,7 @@ ovr_edit = st.data_editor(
     column_config={
         "instrument_key": st.column_config.SelectboxColumn(options=keys, required=True),
         "field": st.column_config.SelectboxColumn(options=["cost_basis"], default="cost_basis", required=True),
-        "value": st.column_config.NumberColumn(required=True, format="%.2f"),
+        "value": st.column_config.NumberColumn(required=True, format="accounting"),
         "currency": st.column_config.SelectboxColumn(options=["", "GBP", "EUR", "USD", "CHF", "CAD"],
                                                      help="Currency of the value; blank = the holding's own currency"),
         "active": st.column_config.CheckboxColumn(default=True),

@@ -4,6 +4,7 @@ import pandas as pd
 import streamlit as st
 
 from core import automap, db, prices
+from core.ui import table
 from core.portfolio import value_cash, value_positions
 from core.state import engine, reporting_currency
 
@@ -101,40 +102,29 @@ if not vc.empty:
     parts.append(vc[["bank", "value", "day_change"]])
 by_bank = pd.concat(parts).groupby("bank", as_index=False).sum().sort_values("value", ascending=False)
 by_bank["share"] = by_bank["value"] / total if total else 0
-st.dataframe(_r(by_bank), hide_index=True, width="stretch", column_config={
-    "value": st.column_config.NumberColumn(format="localized"),
-    "day_change": st.column_config.NumberColumn("today", format="localized"),
-    "share": st.column_config.NumberColumn(format="percent"),
-})
+table(by_bank.rename(columns={"day_change": "today"}), whole=("value", "today"), pct=("share",), pl=("today",))
 
 if not vp.empty:
     live = vp[vp.price_source == "live"].dropna(subset=["day_pct"])
     if not live.empty:
         st.markdown("#### Top movers today")
         m = live.reindex(live["day_pct"].abs().sort_values(ascending=False).index).head(8)
-        st.dataframe(_r(m)[["symbol", "description", "ticker", "day_pct", "day_change", "value"]],
-                     hide_index=True, width="stretch", column_config={
-                         "day_pct": st.column_config.NumberColumn("today %", format="percent"),
-                         "day_change": st.column_config.NumberColumn("today", format="localized"),
-                         "value": st.column_config.NumberColumn(format="localized"),
-                     })
+        table(m[["symbol", "description", "ticker", "day_pct", "day_change", "value"]]
+              .rename(columns={"day_pct": "today %", "day_change": "today"}),
+              whole=("today", "value"), pct=("today %",), pl=("today %", "today"))
 
     st.markdown("#### Positions")
     banks = st.multiselect("Banks", sorted(vp.bank.unique()), default=sorted(vp.bank.unique()))
     show = vp[vp.bank.isin(banks)].sort_values("value", ascending=False)
-    st.dataframe(_r(show)[["bank", "symbol", "description", "ticker", "price_source", "pricing", "price_as_of", "stale",
-                       "quantity", "currency", "price", "value", "day_change", "mtd_change", "cost", "unrealised", "cost_overridden", "as_of"]],
-                 hide_index=True, width="stretch", column_config={
-                     c: st.column_config.NumberColumn(format="localized")
-                     for c in ("value", "day_change", "mtd_change", "cost", "unrealised")
-                 })
+    table(show[["bank", "symbol", "description", "ticker", "price_source", "pricing", "price_as_of", "stale",
+                "quantity", "currency", "price", "value", "day_change", "mtd_change", "cost", "unrealised",
+                "cost_overridden", "as_of"]],
+          whole=("value", "day_change", "mtd_change", "cost", "unrealised"), qty=("quantity",),
+          pl=("day_change", "mtd_change", "unrealised"))
 
 if not vc.empty:
     st.markdown("#### Cash and other holdings")
-    st.dataframe(_r(vc)[["bank", "account", "label", "kind", "currency", "amount", "value", "as_of"]],
-                 hide_index=True, width="stretch",
-                 column_config={"value": st.column_config.NumberColumn(format="localized"),
-                                "amount": st.column_config.NumberColumn(format="localized")})
+    table(vc[["bank", "account", "label", "kind", "currency", "amount", "value", "as_of"]], whole=("value",))
 
 tx = db.all_transactions(eng)
 if not tx.empty:
@@ -144,6 +134,5 @@ if not tx.empty:
         if r.empty:
             st.caption("No realised P&L in imported transactions.")
         else:
-            st.dataframe(r.groupby(["bank", "currency"], as_index=False)["realized_pnl"].sum(),
-                         hide_index=True, width="stretch")
+            table(r.groupby(["bank", "currency"], as_index=False)["realized_pnl"].sum(), pl=("realized_pnl",))
             st.caption("In each trade's currency, as reported by the bank.")

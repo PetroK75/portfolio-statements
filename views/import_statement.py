@@ -12,6 +12,7 @@ import streamlit as st
 from core import db
 from core.parsers import SUPPORTED, detect
 from core.state import engine
+from core.ui import EDIT_MONEY, table
 
 st.title("Import statement")
 st.caption("Statements are parsed by local code in this app. Nothing is sent to an external service.")
@@ -115,9 +116,7 @@ else:
     if checks.empty:
         st.warning("This statement has no totals to check against.")
     else:
-        st.dataframe(checks, hide_index=True, width="stretch",
-                     column_config={k: st.column_config.NumberColumn(format="%.2f")
-                                    for k in ("statement", "parsed", "difference")})
+        table(checks)
     for w in ps.warnings:
         st.warning(w)
 
@@ -127,11 +126,11 @@ else:
         if not pdf.empty and pdf["quantity"].isna().all():
             st.caption("This statement gives values, not quantities. Map Yahoo tickers to have values "
                        "follow live prices; cost is derived from net cash invested.")
-        st.dataframe(pdf, hide_index=True, width="stretch")
+        table(pdf, qty=("quantity", "multiplier"))
     with tab_c:
-        st.dataframe(pd.DataFrame([c.__dict__ for c in ps.cash]), hide_index=True, width="stretch")
+        table(pd.DataFrame([c.__dict__ for c in ps.cash]))
     with tab_t:
-        st.dataframe(pd.DataFrame([t.__dict__ for t in ps.transactions]), hide_index=True, width="stretch")
+        table(pd.DataFrame([t.__dict__ for t in ps.transactions]), qty=("quantity",))
 
     st.divider()
     ok = ps.all_checks_ok
@@ -178,8 +177,8 @@ if dups is not None:
         extra = dups[~dups["keep"]]
         st.warning(f"{len(extra)} extra cop{'y' if len(extra) == 1 else 'ies'} found. "
                    "Rows marked keep = True stay; the others would be removed.")
-        st.dataframe(dups[["id", "bank", "trade_date", "tx_type", "currency", "amount", "symbol",
-                           "description", "import_id", "keep"]], hide_index=True, width="stretch")
+        table(dups[["id", "bank", "trade_date", "tx_type", "currency", "amount", "symbol",
+                           "description", "import_id", "keep"]], plain=("id", "import_id"))
         if st.button(f"Remove {len(extra)} extra copies", type="primary"):
             n = db.remove_transactions(engine(), extra["id"])
             st.session_state.pop("dups", None)
@@ -191,7 +190,7 @@ hist = db.list_imports(engine())
 if hist.empty:
     st.caption("Nothing imported yet.")
 else:
-    st.dataframe(hist, hide_index=True, width="stretch")
+    table(hist, plain=("id",))
     with st.expander("Undo an import"):
         iid = st.selectbox("Import id", hist["id"].tolist())
         if st.button("Delete this import and its positions/transactions"):
