@@ -79,3 +79,19 @@ def test_dividend_recorded_gross_with_withholding():
     wht = [t for t in st.transactions if t.tx_type == "withholding_tax"][0]
     assert div.amount == pytest.approx(23.53) and wht.amount == pytest.approx(-3.53)
     assert st.all_checks_ok          # cash still reconciles: gross + withholding = net
+
+
+def test_suggest_pairs_across_currencies():
+    rates = {"EUR": pd.Series([0.86], index=pd.to_datetime(["2024-01-01"]))}
+    from core.tax import to_gbp
+    p = pd.DataFrame([
+        dict(id=1, account_id=1, fingerprint="a", trade_date="2024-04-01", currency="GBP", amount=-50000.0,
+             bank="Saxo", account_ref="1", label=None),
+        dict(id=2, account_id=2, fingerprint="b", trade_date="2024-04-03", currency="EUR", amount=57500.0,
+             bank="SQ", account_ref="S", label=None),                # 57,500 x 0.86 = 49,450 (1.1% off)
+        dict(id=3, account_id=2, fingerprint="c", trade_date="2024-04-03", currency="EUR", amount=30000.0,
+             bank="SQ", account_ref="S", label=None),
+    ])
+    pairs = suggest_pairs(p, to_gbp=lambda a, c, d: to_gbp(a, c, d, rates))
+    assert len(pairs) == 1 and pairs[0]["in_id"] == 2 and pairs[0]["conversion"] == "GBP → EUR"
+    assert suggest_pairs(p) == []                                   # without rates, no cross-currency match

@@ -5,7 +5,8 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from core import db
+from core import db, prices
+from core.tax import to_gbp
 from core.payments import CATEGORIES, suggest_pairs
 from core.state import engine
 
@@ -25,22 +26,32 @@ c2.metric("Not yet labelled", int(unlabelled.sum()))
 c3.metric("Labelled", int((~unlabelled).sum()))
 
 # ------------------------------------------------------------- own-transfer suggestions
-pairs = suggest_pairs(p)
+ccys = tuple(sorted(set(p["currency"].dropna()) - {"GBP"}))
+start_d = (pd.to_datetime(p["trade_date"]).min() - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
+rates = prices.gbp_rates(ccys, start_d) if ccys else {}
+pairs = suggest_pairs(p, to_gbp=lambda a, c, d: to_gbp(a, c, d, rates))
 if pairs:
     st.markdown("#### Looks like transfers between your own accounts")
-    st.caption("Same currency, amounts within 1%, dates within 5 days. Tick the ones that are right and accept.")
+    st.caption("Dates within 5 days. Same currency: amounts within 1%. Different currencies (converted on the "
+               "way): amounts within 2% after converting both at that day's rate. Tick the right ones and accept.")
     sdf = pd.DataFrame([{"accept": True, "from": x["out_account"], "out date": x["out_date"],
-                         "to": x["in_account"], "in date": x["in_date"], "currency": x["currency"],
-                         "amount": round(x["amount"], 2), "days apart": x["days_apart"]} for x in pairs])
+                         "sent": round(-x["out_amount"], 2), "sent ccy": x["out_currency"],
+                         "to": x["in_account"], "in date": x["in_date"],
+                         "received": round(x["amount"], 2), "received ccy": x["in_currency"],
+                         "conversion": x["conversion"] or "", "days apart": x["days_apart"]} for x in pairs])
     ed = st.data_editor(sdf, hide_index=True, width="stretch", key="pairs_ed",
                         disabled=[c for c in sdf.columns if c != "accept"],
-                        column_config={"amount": st.column_config.NumberColumn(format="accounting")})
+                        column_config={"sent": st.column_config.NumberColumn(format="accounting"),
+                                       "received": st.column_config.NumberColumn(format="accounting")})
     if st.button("Accept ticked pairs as own transfers", type="primary"):
         n = 0
         for row, x in zip(ed.itertuples(), pairs):
             if row.accept:
-                db.save_label(eng, int(x["out_account_id"]), x["out_fp"], f"Transfer to {x['in_account']}", "own transfer")
-                db.save_label(eng, int(x["in_account_id"]), x["in_fp"], f"Transfer from {x['out_account']}", "own transfer")
+                conv = f" (converted {x['conversion']})" if x["conversion"] else ""
+                db.save_label(eng, int(x["out_account_id"]), x["out_fp"], f"Transfer to {x['in_account']}{conv}",
+                              "own transfer")
+                db.save_label(eng, int(x["in_account_id"]), x["in_fp"], f"Transfer from {x['out_account']}{conv}",
+                              "own transfer")
                 n += 1
         st.success(f"Labelled {n} pair(s).")
         st.rerun()
