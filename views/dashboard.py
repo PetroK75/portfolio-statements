@@ -29,13 +29,21 @@ held = set(pos["instrument_key"]) if not pos.empty else set()
 tick_of = {k: t for k, t in zip(tmap.get("instrument_key", []), tmap.get("yahoo_ticker", []))
            if isinstance(t, str) and t}
 # options are priced by the option pricer (Yahoo mid, else Black-Scholes), not by daily closes
+# the statement's own price for each contract anchors the model's vol between statements
+stmt_px = {}
+if not pos.empty:
+    for r in pos.itertuples():
+        units = (r.quantity or 0) * (r.multiplier if pd.notna(r.multiplier) and r.multiplier else 1.0)
+        if automap.option_parts(r.instrument_key) and units and pd.notna(r.market_value):
+            stmt_px[r.instrument_key] = (abs(r.market_value / units), str(pd.Timestamp(r.as_of).date()))
 opt_specs = []
 for k in sorted(held):
     parts = automap.option_parts(k)
     if parts:
         und, exp, strike, pc = parts
         c = tick_of.get(k) if prices.is_option_symbol(tick_of.get(k)) else None
-        opt_specs.append((k, und, exp.isoformat(), strike, pc, c))
+        px, d = stmt_px.get(k, (None, None))
+        opt_specs.append((k, und, exp.isoformat(), strike, pc, c, px, d))
 marks = prices.option_marks(tuple(opt_specs)) if opt_specs else {}
 mapped = tuple(sorted({t for k, t in tick_of.items() if k in held and t != automap.NO_PRICE
                        and not prices.is_option_symbol(t) and not automap.option_parts(k)}))

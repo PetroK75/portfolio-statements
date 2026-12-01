@@ -182,3 +182,22 @@ def test_no_price_ticker_values_at_zero_and_is_not_flagged():
     closes = pd.DataFrame(index=pd.to_datetime(["2026-11-25"]))
     v = value_positions(pos, tmap, pd.DataFrame(), "EUR", closes, {}).iloc[0]
     assert v.value == 0 and v.price_source == "none (value 0)" and not v.stale
+
+
+def test_statement_price_anchors_vol_when_no_live_quotes():
+    """Overnight: no bids/asks, and stale junk quotes on other strikes. The statement's own
+    price for the contract sets the vol, so the mark stays close to the bank's."""
+    T0 = years_to_expiry(EXP, datetime(2026, 11, 27, 21, tzinfo=timezone.utc))
+    stmt = bs_price(5900.0, 5800, T0, 0.04, 0.013, 0.18, "P")
+    junk = [{"contractSymbol": "n5700", "strike": 5700.0, "type": "P", "bid": 400.0, "ask": 410.0,
+             "impliedVolatility": 0.0}]
+    mkt = Market(spot=lambda u: (6000.0, 5950.0), chain=lambda u, e: junk, rate=lambda: 0.04,
+                 vix=lambda: 0.3, close_on=lambda u, d: 5900.0)
+    now = datetime(2026, 12, 1, 1, tzinfo=timezone.utc)
+    m = mark("SPX", EXP, 5800, "P", None, "^SPX", mkt, now, anchor=(stmt, "2026-11-27"))
+    assert "statement price" in m["inputs"]["vol_source"]
+    assert m["inputs"]["vol"] == pytest.approx(0.18, abs=1e-4)
+    assert m["price"] == pytest.approx(bs_price(6000.0, 5800, years_to_expiry(EXP, now), 0.04, 0.013, 0.18, "P"))
+    # an old statement (over a month) doesn't anchor
+    old = mark("SPX", EXP, 5800, "P", None, "^SPX", mkt, now, anchor=(stmt, "2026-09-01"))
+    assert "statement" not in (old["inputs"]["vol_source"] or "")

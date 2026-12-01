@@ -232,19 +232,37 @@ def yahoo_market():
         s = spot("^VIX")
         return s[0] / 100 if s else None
 
-    return Market(spot=spot, chain=chain, rate=rate, vix=vix)
+    def close_on(u, day):
+        if ("hist", u) not in memo:
+            try:
+                h = yf.Ticker(u).history(period="3mo", auto_adjust=False)["Close"].dropna()
+                h.index = pd.to_datetime(h.index).tz_localize(None).normalize()
+                memo[("hist", u)] = h
+            except Exception:
+                memo[("hist", u)] = None
+        h = memo[("hist", u)]
+        if h is None:
+            return None
+        h = h[h.index <= pd.Timestamp(day)]
+        return float(h.iloc[-1]) if len(h) else None
+
+    return Market(spot=spot, chain=chain, rate=rate, vix=vix, close_on=close_on)
 
 
 @st.cache_data(ttl=60, show_spinner="Pricing options…")
 def option_marks(specs: Tuple[tuple, ...]) -> Dict[str, dict]:
-    """specs: (instrument_key, underlying, expiry ISO, strike, 'C'|'P', contract code or None).
+    """specs: (instrument_key, underlying, expiry ISO, strike, 'C'|'P', contract code or None
+    [, statement price per unit, statement date ISO]).
     Returns {instrument_key: mark} — Yahoo mid when quoted, else Black-Scholes."""
     from core.options import mark
     mkt = yahoo_market()
     out = {}
-    for key, und, exp, strike, pc, contract in specs:
+    for spec in specs:
+        key, und, exp, strike, pc, contract = spec[:6]
+        anchor = (spec[6], spec[7]) if len(spec) >= 8 and spec[6] else None
         m = mark(und, date.fromisoformat(exp), float(strike), pc, contract,
-                 OPTION_UNDERLYING.get(und, "^" + und if und in ("SPX", "NDX", "RUT") else und), mkt)
+                 OPTION_UNDERLYING.get(und, "^" + und if und in ("SPX", "NDX", "RUT") else und), mkt,
+                 anchor=anchor)
         if m:
             out[key] = m
     return out

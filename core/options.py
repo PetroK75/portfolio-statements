@@ -2,7 +2,9 @@
 
 Black-Scholes inputs (all market data from Yahoo; nothing about holdings is sent):
   spot    live underlying level (e.g. ^SPX), and previous close for day change
-  vol     calibrated to the market: implied from live bid/ask mids of other strikes
+  vol     the vol implied by the bank's own statement price for this contract (statement
+          up to 31 days old, with the underlying's close on the statement date); else
+          implied from live bid/ask mids of other strikes
           (same expiry and type), interpolated to this strike; else Yahoo's IV
           field for the contract / across strikes; else VIX (or 20%)
   rate    13-week T-bill yield (^IRX), continuous compounding approximation
@@ -10,7 +12,9 @@ Black-Scholes inputs (all market data from Yahoo; nothing about holdings is sent
   T       calendar time to expiry (16:00 New York on the expiry date)
 Index options (SPX, NDX, RUT, XSP) are European, so Black-Scholes applies
 directly. For American-style stock options it is an approximation.
-Last trades are not used as marks: on illiquid strikes they can be days old.
+Last trades are not used as marks: on illiquid strikes they can be days old. Outside US
+market hours Yahoo shows no bids/asks (or stale ones), which is why the statement-implied
+vol comes first: it keeps the mark close to the bank's own between statements.
 """
 from __future__ import annotations
 
@@ -88,12 +92,14 @@ class Market:
     chain: Callable[[str, date], Optional[list]]      # -> list of dicts: contractSymbol, strike, type, bid, ask, impliedVolatility
     rate: Callable[[], Optional[float]]               # annual risk-free (decimal)
     vix: Callable[[], Optional[float]]                # VIX level / 100
+    close_on: Optional[Callable[[str, date], Optional[float]]] = None   # underlying close on/before a day
 
 
 def mark(und: str, expiry: date, strike: float, pc: str, contract: Optional[str], yahoo_und: str,
-         mkt: Market, now: Optional[datetime] = None) -> Optional[dict]:
+         mkt: Market, now: Optional[datetime] = None, anchor: Optional[tuple] = None) -> Optional[dict]:
     """Price one option. Returns dict with price, prev, basis ('mid' | 'black-scholes'),
-    as_of and the inputs used; None if no spot is available."""
+    as_of and the inputs used; None if no spot is available.
+    anchor: (statement price per unit, statement date) for this contract, if known."""
     now = now or datetime.now(timezone.utc)
     rows = mkt.chain(yahoo_und, expiry) or []
     row = next((r for r in rows if contract and r.get("contractSymbol") == contract), None)
@@ -111,14 +117,25 @@ def mark(und: str, expiry: date, strike: float, pc: str, contract: Optional[str]
     q = DIVIDEND_YIELD.get(und, 0.015)
 
     vol, vol_src = None, None
+    # 0) the vol implied by the statement's own price for this contract
+    if anchor and mkt.close_on and anchor[0] and anchor[0] > 0:
+        px0, d0 = float(anchor[0]), anchor[1]
+        if isinstance(d0, str):
+            d0 = date.fromisoformat(d0[:10])
+        if 0 <= (now.date() - d0).days <= 31:
+            S0 = mkt.close_on(yahoo_und, d0)
+            T0 = years_to_expiry(expiry, datetime.combine(d0, time(21, 0), tzinfo=timezone.utc))
+            iv = implied_vol(px0, S0, strike, T0, r, q, pc) if S0 and T0 > 0 else None
+            if iv and 0.03 < iv < 2.0:
+                vol, vol_src = iv, f"implied from statement price ({d0:%d/%m})"
     # 1) calibrate to the market: vols implied by live mids of quoted strikes, same expiry/type
-    if S:
+    if S and vol is None:
         smile = []
         for x in rows:
             if x.get("type") != pc or x is row:
                 continue
             b, a = float(x.get("bid") or 0), float(x.get("ask") or 0)
-            if b > 0 and a > 0:
+            if b > 0 and a >= b and (a - b) <= 0.3 * (a + b) / 2:   # two-sided, not a stale wide quote
                 iv = implied_vol((b + a) / 2, S, float(x["strike"]), T, r, q, pc)
                 if iv:
                     smile.append((float(x["strike"]), iv))
