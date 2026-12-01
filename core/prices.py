@@ -29,8 +29,54 @@ def closes(tickers: Tuple[str, ...], start: str) -> pd.DataFrame:
     if isinstance(c, pd.Series):
         c = c.to_frame(tickers[0])
     c.index = pd.to_datetime(c.index).tz_localize(None).normalize()
+    # Yahoo's daily history for some (mostly European) listings lags a day behind its
+    # intraday data; top up with the latest intraday price where it is newer.
+    try:
+        intr = yf.download(list(tickers), period="5d", interval="60m", auto_adjust=False,
+                           progress=False, group_by="column", threads=True)
+        ic = intr["Close"] if not intr.empty else pd.DataFrame()
+        if isinstance(ic, pd.Series):
+            ic = ic.to_frame(tickers[0])
+        c = merge_latest(c, ic, official=_official_price)
+    except Exception:
+        pass
     # no forward-fill: a missing day must stay visible so stale prices can be detected
     return c.sort_index()
+
+
+def _official_price(ticker: str, day: pd.Timestamp) -> Optional[float]:
+    """Yahoo's regular-market price if it is for `day` (includes closing auctions)."""
+    try:
+        import yfinance as yf
+        info = yf.Ticker(ticker).get_info()
+        p, t = info.get("regularMarketPrice"), info.get("regularMarketTime")
+        if p and t:
+            tz = info.get("exchangeTimezoneName") or "UTC"
+            if pd.Timestamp(t, unit="s", tz="UTC").tz_convert(tz).normalize().tz_localize(None) == day:
+                return float(p)
+    except Exception:
+        return None
+    return None
+
+
+def merge_latest(daily: pd.DataFrame, intraday: pd.DataFrame, official=None) -> pd.DataFrame:
+    """Add each ticker's latest price as a new day when Yahoo's intraday data has a newer
+    trading day than its daily history. Uses the official market price for that day when
+    available (`official(ticker, day)`), else the last intraday bar."""
+    if intraday is None or intraday.empty:
+        return daily
+    out = daily.copy()
+    for t in intraday.columns:
+        s = intraday[t].dropna()
+        if s.empty:
+            continue
+        ts = pd.Timestamp(s.index[-1])
+        day = pd.Timestamp(ts.date())
+        last_daily = out[t].dropna().index.max() if t in out.columns and out[t].notna().any() else None
+        if last_daily is None or day > last_daily:
+            px = official(t, day) if official else None
+            out.loc[day, t] = px if px else float(s.iloc[-1])
+    return out.sort_index()
 
 
 @st.cache_data(ttl=86400, show_spinner=False)

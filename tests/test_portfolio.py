@@ -1,3 +1,4 @@
+import pytest
 import numpy as np
 import pandas as pd
 
@@ -130,3 +131,24 @@ def test_gbp_cost_override_converted_to_reporting_currency():
     closes = pd.DataFrame({"GBPEUR=X": [1.15, 1.2, 1.2]}, index=IDX)
     v = value_positions(pos, pd.DataFrame(), ovr, "EUR", closes, {}).iloc[0]
     assert v.cost_overridden and np.isclose(v.cost, 10000 * 1.2)
+
+
+def test_merge_latest_tops_up_lagging_daily_history():
+    from core.prices import merge_latest
+    daily = pd.DataFrame({"IGD.MI": [4.70, 4.75], "TSM": [353.34, 365.06]},
+                         index=pd.to_datetime(["2026-11-26", "2026-11-27"]))
+    daily.loc[pd.Timestamp("2026-11-30"), "TSM"] = 365.37            # US daily bar already there
+    intr = pd.DataFrame({"IGD.MI": [4.74, 4.735], "TSM": [365.0, 365.37]},
+                        index=pd.to_datetime(["2026-11-30 16:00", "2026-11-30 17:00"]).tz_localize("Europe/Rome"))
+    out = merge_latest(daily, intr)
+    assert out.loc[pd.Timestamp("2026-11-30"), "IGD.MI"] == pytest.approx(4.735)   # topped up
+    assert out.loc[pd.Timestamp("2026-11-30"), "TSM"] == pytest.approx(365.37)     # unchanged
+    assert out["IGD.MI"].dropna().index.max() == pd.Timestamp("2026-11-30")
+
+
+def test_merge_latest_prefers_official_close():
+    from core.prices import merge_latest
+    daily = pd.DataFrame({"IGD.MI": [4.75]}, index=pd.to_datetime(["2026-11-27"]))
+    intr = pd.DataFrame({"IGD.MI": [4.75]}, index=pd.to_datetime(["2026-11-30 17:00"]).tz_localize("Europe/Rome"))
+    out = merge_latest(daily, intr, official=lambda t, d: 4.735)
+    assert out.loc[pd.Timestamp("2026-11-30"), "IGD.MI"] == pytest.approx(4.735)
