@@ -178,6 +178,8 @@ account_settings = Table(
     "account_settings", metadata,
     Column("account_id", Integer, ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True),
     Column("wrapper", String(20), nullable=False, default="taxable"),   # taxable | ISA | SIPP | other-exempt
+    Column("display_name", String(100)),     # your name for the account; the bank's reference stays the key
+    Column("base_currency", String(3)),      # your setting; overrides what the statement implies
 )
 
 tx_labels = Table(
@@ -219,8 +221,22 @@ def make_engine(url: str) -> Engine:
     return engine
 
 
+def _add_missing_columns(engine: Engine) -> None:
+    """New (nullable) columns added to existing tables: create_all only creates tables."""
+    from sqlalchemy import inspect
+    insp = inspect(engine)
+    with engine.begin() as conn:
+        for t in metadata.sorted_tables:
+            have = {c["name"] for c in insp.get_columns(t.name)}
+            for c in t.columns:
+                if c.name not in have and c.nullable:
+                    typ = c.type.compile(dialect=engine.dialect)
+                    conn.execute(text(f'alter table "{t.name}" add column "{c.name}" {typ}'))
+
+
 def init_schema(engine: Engine) -> None:
     metadata.create_all(engine)
+    _add_missing_columns(engine)
     if engine.dialect.name == "postgresql":
         with engine.begin() as conn:
             for name in ALL_TABLES:
@@ -241,6 +257,8 @@ def get_or_create_account(conn, bank: str, account_ref: str, base_currency: Opti
         select(accounts.c.id).where(and_(accounts.c.bank == bank, accounts.c.account_ref == account_ref))
     ).first()
     if row:
+        if base_currency:     # refresh what the latest statement implies (your own setting overrides it)
+            conn.execute(update(accounts).where(accounts.c.id == row.id).values(base_currency=base_currency))
         return row.id
     return conn.execute(
         insert(accounts).values(bank=bank, account_ref=account_ref, base_currency=base_currency)
@@ -409,14 +427,28 @@ def _latest_import_ids(conn):
     return [r.iid for r in rows]
 
 
+def account_name():
+    """Your name for the account if set, else '<bank> <reference>'. Needs account_settings joined."""
+    from sqlalchemy import case
+    default = case((accounts.c.account_ref.like("Swissquote%"), accounts.c.account_ref),
+                   else_=accounts.c.bank + " " + accounts.c.account_ref)
+    return func.coalesce(func.nullif(func.trim(account_settings.c.display_name), ""), default).label("account_name")
+
+
+def _acc(join_from, fk):
+    """join_from ⋈ accounts ⟕ account_settings."""
+    return (join_from.join(accounts, fk == accounts.c.id)
+            .outerjoin(account_settings, account_settings.c.account_id == accounts.c.id))
+
+
 def current_positions(engine: Engine) -> pd.DataFrame:
     with engine.connect() as conn:
         ids = _latest_import_ids(conn)
         if not ids:
             return pd.DataFrame()
         q = (
-            select(positions, accounts.c.bank, accounts.c.account_ref)
-            .join(accounts, positions.c.account_id == accounts.c.id)
+            select(positions, accounts.c.bank, accounts.c.account_ref, account_name())
+            .select_from(_acc(positions, positions.c.account_id))
             .where(positions.c.import_id.in_(ids))
         )
         return pd.read_sql(q, conn)
@@ -428,8 +460,8 @@ def current_cash(engine: Engine) -> pd.DataFrame:
         if not ids:
             return pd.DataFrame()
         q = (
-            select(cash_balances, accounts.c.bank, accounts.c.account_ref)
-            .join(accounts, cash_balances.c.account_id == accounts.c.id)
+            select(cash_balances, accounts.c.bank, accounts.c.account_ref, account_name())
+            .select_from(_acc(cash_balances, cash_balances.c.account_id))
             .where(cash_balances.c.import_id.in_(ids))
         )
         return pd.read_sql(q, conn)
@@ -443,9 +475,9 @@ def read_table(engine: Engine, table: Table) -> pd.DataFrame:
 def list_imports(engine: Engine) -> pd.DataFrame:
     with engine.connect() as conn:
         q = (
-            select(imports.c.id, accounts.c.bank, accounts.c.account_ref, imports.c.period_start,
+            select(imports.c.id, accounts.c.bank, accounts.c.account_ref, account_name(), imports.c.period_start,
                    imports.c.period_end, imports.c.file_name, imports.c.imported_at)
-            .join(accounts, imports.c.account_id == accounts.c.id)
+            .select_from(_acc(imports, imports.c.account_id))
             .order_by(imports.c.imported_at.desc())
         )
         return pd.read_sql(q, conn)
@@ -454,8 +486,8 @@ def list_imports(engine: Engine) -> pd.DataFrame:
 def all_transactions(engine: Engine) -> pd.DataFrame:
     with engine.connect() as conn:
         q = (
-            select(transactions, accounts.c.bank, accounts.c.account_ref)
-            .join(accounts, transactions.c.account_id == accounts.c.id)
+            select(transactions, accounts.c.bank, accounts.c.account_ref, account_name())
+            .select_from(_acc(transactions, transactions.c.account_id))
             .order_by(transactions.c.trade_date)
         )
         return pd.read_sql(q, conn)
@@ -511,10 +543,43 @@ def replace_rows(engine: Engine, table: Table, df: pd.DataFrame, key: str = "id"
 
 def account_wrappers(engine: Engine) -> pd.DataFrame:
     with engine.connect() as conn:
-        q = (select(accounts.c.id.label("account_id"), accounts.c.bank, accounts.c.account_ref,
+        q = (select(accounts.c.id.label("account_id"), accounts.c.bank, accounts.c.account_ref, account_name(),
                     func.coalesce(account_settings.c.wrapper, "taxable").label("wrapper"))
              .select_from(accounts.outerjoin(account_settings, account_settings.c.account_id == accounts.c.id)))
         return pd.read_sql(q, conn)
+
+
+def accounts_overview(engine: Engine) -> pd.DataFrame:
+    """One row per account with your settings and what the statements say."""
+    with engine.connect() as conn:
+        last = (select(imports.c.account_id, func.min(imports.c.period_start).label("history_from"),
+                       func.max(imports.c.period_end).label("latest_statement"),
+                       func.count(imports.c.id).label("statements"))
+                .group_by(imports.c.account_id).subquery())
+        q = (select(accounts.c.id.label("account_id"), accounts.c.bank, accounts.c.account_ref,
+                    account_settings.c.display_name,
+                    accounts.c.base_currency.label("statement_base_currency"),
+                    account_settings.c.base_currency.label("base_currency"),
+                    func.coalesce(account_settings.c.wrapper, "taxable").label("wrapper"),
+                    last.c.history_from, last.c.latest_statement, last.c.statements)
+             .select_from(accounts.outerjoin(account_settings, account_settings.c.account_id == accounts.c.id)
+                          .outerjoin(last, last.c.account_id == accounts.c.id))
+             .order_by(accounts.c.bank, accounts.c.account_ref))
+        return pd.read_sql(q, conn)
+
+
+def save_account_settings(engine: Engine, account_id: int, display_name: Optional[str] = None,
+                          base_currency: Optional[str] = None, wrapper: Optional[str] = None) -> None:
+    vals = {"display_name": (display_name or "").strip() or None,
+            "base_currency": (base_currency or "").strip().upper() or None}
+    if wrapper:
+        vals["wrapper"] = wrapper
+    with engine.begin() as conn:
+        w = account_settings.c.account_id == account_id
+        if conn.execute(select(account_settings.c.account_id).where(w)).first():
+            conn.execute(update(account_settings).where(w).values(**vals))
+        else:
+            conn.execute(insert(account_settings).values(account_id=account_id, **{"wrapper": "taxable", **vals}))
 
 
 def set_wrapper(engine: Engine, account_id: int, wrapper: str) -> None:
@@ -530,9 +595,9 @@ def payments(engine: Engine) -> pd.DataFrame:
     with engine.connect() as conn:
         q = (select(transactions.c.id, transactions.c.account_id, transactions.c.fingerprint,
                     transactions.c.trade_date, transactions.c.tx_type, transactions.c.currency, transactions.c.amount,
-                    transactions.c.description, accounts.c.bank, accounts.c.account_ref,
+                    transactions.c.description, accounts.c.bank, accounts.c.account_ref, account_name(),
                     tx_labels.c.label, tx_labels.c.category)
-             .join(accounts, transactions.c.account_id == accounts.c.id)
+             .select_from(_acc(transactions, transactions.c.account_id))
              .outerjoin(tx_labels, and_(tx_labels.c.account_id == transactions.c.account_id,
                                         tx_labels.c.fingerprint == transactions.c.fingerprint))
              .where(transactions.c.tx_type.in_(["deposit", "withdrawal", "expense"]))

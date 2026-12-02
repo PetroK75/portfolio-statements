@@ -105,13 +105,14 @@ if not vp.empty:
     if vp["value"].isna().any():
         st.warning("Some values couldn't be converted (missing FX). Check the Positions table.")
 
-st.markdown("#### By bank")
+st.markdown("#### By account")
 parts = []
 if not vp.empty:
-    parts.append(vp[["bank", "value", "day_change"]])
+    parts.append(vp[["bank", "account", "value", "day_change"]])
 if not vc.empty:
-    parts.append(vc[["bank", "value", "day_change"]])
-by_bank = pd.concat(parts).groupby("bank", as_index=False).sum().sort_values("value", ascending=False)
+    parts.append(vc[["bank", "account", "value", "day_change"]])
+by_bank = (pd.concat(parts).assign(account=lambda d: d["account"].fillna(""))
+           .groupby(["bank", "account"], as_index=False).sum().sort_values("value", ascending=False))
 by_bank["share"] = by_bank["value"] / total if total else 0
 table(by_bank.rename(columns={"day_change": "today"}), whole=("value", "today"), pct=("share",), pl=("today",))
 
@@ -125,9 +126,10 @@ if not vp.empty:
               whole=("today", "value"), pct=("today %",), pl=("today %", "today"))
 
     st.markdown("#### Positions")
-    banks = st.multiselect("Banks", sorted(vp.bank.unique()), default=sorted(vp.bank.unique()))
-    show = vp[vp.bank.isin(banks)].sort_values("value", ascending=False)
-    table(show[["bank", "symbol", "description", "ticker", "price_source", "pricing", "price_as_of", "stale",
+    accts = sorted(vp.account.astype(str).unique())
+    picked = st.multiselect("Accounts", accts, default=accts)
+    show = vp[vp.account.astype(str).isin(picked)].sort_values("value", ascending=False)
+    table(show[["account", "symbol", "description", "ticker", "price_source", "pricing", "price_as_of", "stale",
                 "quantity", "currency", "price", "value", "day_change", "mtd_change", "cost", "unrealised",
                 "cost_overridden", "as_of"]],
           whole=("value", "day_change", "mtd_change", "cost", "unrealised"), qty=("quantity",),

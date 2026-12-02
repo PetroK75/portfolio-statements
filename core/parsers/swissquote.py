@@ -108,6 +108,21 @@ def sniff(raw: bytes, file_name: str = "") -> bool:
     return head.replace(" ", "").lower().startswith("date;order#;transaction;symbol;name;isin;quantity")
 
 
+# Swissquote charges these in the account's base currency
+BASE_CCY_HINTS = {"Custody Fees", "Card subscription fee"}   # (interest is charged per currency)
+
+
+def _base_currency(recs, g) -> Optional[str]:
+    """The export doesn't state the base currency: take the currency Swissquote's own
+    account fees are charged in; failing that, the currency with the most cash movements."""
+    from collections import Counter
+    fees = Counter(g(r, "Currency").upper() for _, _, r in recs if g(r, "Transaction") in BASE_CCY_HINTS)
+    if fees:
+        return fees.most_common(1)[0][0]
+    cash = Counter(g(r, "Currency").upper() for _, _, r in recs if _num(g(r, "Net Amount")) is not None)
+    return cash.most_common(1)[0][0] if cash else None
+
+
 def parse(raw: bytes, file_name: str = "") -> ParsedStatement:
     if raw[:2] == b"PK":
         rows = _xlsx_rows(raw)
@@ -300,7 +315,7 @@ def parse(raw: bytes, file_name: str = "") -> ParsedStatement:
     dmax = recs[-1][0].date() if recs else date.today()
     return ParsedStatement(
         bank=BANK, account_ref=f"Swissquote from {dmin:%Y-%m}" if dmin else "Swissquote",
-        base_currency="CHF", period_start=dmin, period_end=dmax,
+        base_currency=_base_currency(recs, g), period_start=dmin, period_end=dmax,
         positions=positions, cash=[CashBalance(c, v) for c, v in sorted(last_balance.items())],
         transactions=txs, checks=checks, warnings=warnings,
     )

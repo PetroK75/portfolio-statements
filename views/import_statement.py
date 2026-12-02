@@ -190,7 +190,7 @@ hist = db.list_imports(engine())
 if hist.empty:
     st.caption("Nothing imported yet.")
 else:
-    table(hist, plain=("id",))
+    table(hist.rename(columns={"account_name": "account"}).drop(columns=["account_ref"]), plain=("id",))
     with st.expander("Undo an import"):
         iid = st.selectbox("Import id", hist["id"].tolist())
         if st.button("Delete this import and its positions/transactions"):

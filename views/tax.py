@@ -196,19 +196,11 @@ else:
 # ------------------------------------------------------------------ settings
 with st.expander("⚙️  Settings: accounts and opening lots"):
     st.markdown("##### Accounts")
-    st.caption("ISA, SIPP and other exempt accounts are left out of the tax figures.")
-    w = wrappers
-    if w.empty:
-        st.caption("No accounts yet.")
-    else:
-        ed = st.data_editor(w, hide_index=True, width="stretch", key="wrap_ed",
-                            disabled=["account_id", "bank", "account_ref"],
-                            column_config={"account_id": None, "wrapper": st.column_config.SelectboxColumn(
-                                "treatment", options=["taxable", "ISA", "SIPP", "other-exempt"], required=True)})
-        if st.button("Save account settings"):
-            for r in ed.itertuples():
-                db.set_wrapper(eng, int(r.account_id), r.wrapper)
-            st.success("Saved.")
+    st.caption("ISA, SIPP and other exempt accounts are left out of the tax figures. Set each account's "
+               "treatment (and its name) on the **Accounts** page.")
+    if not wrappers.empty:
+        show(wrappers[["account_name", "wrapper"]].rename(columns={"account_name": "account",
+                                                                   "wrapper": "treatment"}))
 
     st.markdown("##### Opening lots")
     st.caption("Holdings brought in from elsewhere (e.g. rebased 5 April 2017 values). Easiest: upload your lots "

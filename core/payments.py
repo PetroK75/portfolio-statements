@@ -112,7 +112,8 @@ def suggest_pairs(p: pd.DataFrame, days: int = 5, tolerance: float = 0.01, fx_to
         out.append({"out_id": o.id, "in_id": i.id, "currency": o.currency, "amount": i.amount,
                     "out_amount": o.amount, "out_currency": o.currency, "in_currency": i.currency,
                     "conversion": conv, "out_date": o.trade_date, "in_date": i.trade_date,
-                    "out_account": f"{o.bank} {o.account_ref}", "in_account": f"{i.bank} {i.account_ref}",
+                    "out_account": getattr(o, "account_name", None) or f"{o.bank} {o.account_ref}",
+                    "in_account": getattr(i, "account_name", None) or f"{i.bank} {i.account_ref}",
                     "out_account_id": o.account_id, "in_account_id": i.account_id,
                     "out_fp": o.fingerprint, "in_fp": i.fingerprint, "amount_diff": diff, "days_apart": gap})
     return out

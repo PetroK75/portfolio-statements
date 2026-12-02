@@ -92,14 +92,15 @@ if view.empty:
 known_labels = sorted({str(x) for x in p[~p["auto"]]["label"].dropna() if str(x).strip()})
 if known_labels:
     st.caption("Labels used before: " + "; ".join(known_labels[:20]))
-grid = view[["id", "account_id", "fingerprint", "trade_date", "bank", "account_ref", "currency", "amount",
+grid = view[["id", "account_id", "fingerprint", "trade_date", "account_name", "currency", "amount",
              "label", "category"]].copy()
 ed = st.data_editor(
     grid, hide_index=True, width="stretch", key="pay_ed",
-    disabled=["id", "account_id", "fingerprint", "trade_date", "bank", "account_ref", "currency", "amount"],
-    column_order=["trade_date", "bank", "account_ref", "currency", "amount", "label", "category"],
+    disabled=["id", "account_id", "fingerprint", "trade_date", "account_name", "currency", "amount"],
+    column_order=["trade_date", "account_name", "currency", "amount", "label", "category"],
     column_config={
         "trade_date": st.column_config.DateColumn("date"),
+        "account_name": st.column_config.TextColumn("account"),
         "amount": st.column_config.NumberColumn(format="accounting"),
         "label": st.column_config.TextColumn("who / what", help="e.g. 'from HSBC current account', 'school fees'"),
         "category": st.column_config.SelectboxColumn(options=CATEGORIES),

@@ -22,5 +22,6 @@ pg = st.navigation([
     st.Page("views/manual.py", title="Other holdings", icon="🏠"),
     st.Page("views/payments.py", title="Payments", icon="💸"),
     st.Page("views/tax.py", title="Tax (UK)", icon="🧾"),
+    st.Page("views/accounts.py", title="Accounts", icon="🏦"),
 ])
 pg.run()

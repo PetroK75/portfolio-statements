@@ -155,3 +155,36 @@ def test_payment_defaults_and_illiquid_holdings(tmp_path):
     db.save_label(eng, int(named.account_id), named.fingerprint, "House works", "spending")
     p2 = with_defaults(db.payments(eng))
     assert p2[p2.fingerprint == named.fingerprint].iloc[0].label == "House works"
+
+
+def test_base_currency_from_account_fees():
+    assert swissquote.parse(SPEND.encode()).base_currency == "USD"     # no fees: most cash movements
+    fee = SPEND.replace("05-10-2024 10:00:00;7000003;Card subscription fee;;;;1;0;0;0;-30.0;45650.0;USD",
+                        "05-10-2024 10:00:00;7000003;Card subscription fee;;;;1;0;0;0;-30.0;-30.0;CHF")
+    assert swissquote.parse(fee.encode()).base_currency == "CHF"
+
+
+def test_account_names_and_settings(tmp_path):
+    eng = db.make_engine(f"sqlite:///{tmp_path/'t.db'}")
+    db.save_statement(eng, swissquote.parse(SPEND.encode()), "s.csv", "d" * 64, swissquote.NAME)
+    ov = db.accounts_overview(eng).iloc[0]
+    assert ov.statement_base_currency == "USD" and ov.statements == 1 and ov.wrapper == "taxable"
+    assert db.payments(eng)["account_name"].iloc[0] == "Swissquote from 2024-10"      # default
+    db.save_account_settings(eng, int(ov.account_id), "SQ cards", "chf", "ISA")
+    assert set(db.payments(eng)["account_name"]) == {"SQ cards"}
+    assert set(db.all_transactions(eng)["account_name"]) == {"SQ cards"}
+    ov = db.accounts_overview(eng).iloc[0]
+    assert ov.base_currency == "CHF" and ov.wrapper == "ISA"
+    db.save_account_settings(eng, int(ov.account_id), "  ", None, "taxable")     # blank name -> back to default
+    assert db.payments(eng)["account_name"].iloc[0] == "Swissquote from 2024-10"
+
+
+def test_new_columns_added_to_existing_tables(tmp_path):
+    import sqlalchemy as sa
+    url = f"sqlite:///{tmp_path/'old.db'}"
+    raw = sa.create_engine(url)
+    with raw.begin() as c:     # an account_settings table from before the new columns
+        c.execute(sa.text("create table account_settings (account_id integer primary key, wrapper varchar(20) not null)"))
+    eng = db.make_engine(url)
+    cols = {c["name"] for c in sa.inspect(eng).get_columns("account_settings")}
+    assert {"display_name", "base_currency"} <= cols

@@ -155,7 +155,7 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
         cost = cost_local * cf if cost_local is not None and pd.notna(cost_local) else np.nan
 
         rows.append(dict(
-            bank=r.bank, account=r.account_ref, instrument_key=r.instrument_key,
+            bank=r.bank, account=getattr(r, "account_name", None) or r.account_ref, instrument_key=r.instrument_key,
             symbol=r.symbol, description=shown_name.get(r.instrument_key) or r.description,
             asset_class=r.asset_class,
             ticker=t, price_source=src, currency=ccy, quantity=r.quantity,
@@ -176,7 +176,8 @@ def value_cash(cash: pd.DataFrame, manual: pd.DataFrame, rep: str, closes: pd.Da
     rows = []
     for r in (cash.itertuples() if not cash.empty else []):
         f = fx_points(r.currency, rep, closes)
-        rows.append(dict(bank=r.bank, account=r.account_ref, label=f"Cash {r.currency}",
+        rows.append(dict(bank=r.bank, account=getattr(r, "account_name", None) or r.account_ref,
+                         label=f"Cash {r.currency}",
                          kind="cash", currency=r.currency, amount=r.amount,
                          value=r.amount * f[0], day_change=r.amount * (f[0] - f[1]),
                          mtd_change=r.amount * (f[0] - f[2]), cost=np.nan, as_of=r.as_of))
