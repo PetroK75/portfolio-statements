@@ -7,7 +7,7 @@ import streamlit as st
 
 from core import db, prices
 from core.tax import to_gbp
-from core.payments import CATEGORIES, ILLIQUID, illiquid_holdings, suggest_pairs, with_defaults
+from core.payments import CATEGORIES, ILLIQUID, suggest_pairs, sync_private_funds, with_defaults
 from core.ui import table
 from core.state import engine
 
@@ -21,7 +21,7 @@ if p_all.empty:
     st.info("No payments yet. Import a statement first.")
     st.stop()
 # payments to illiquid funds (private-equity feeders) become holdings on the Other holdings page
-db.sync_illiquid(eng, illiquid_holdings(p_all))
+ill = sync_private_funds(eng)
 cards = p_all[p_all["tx_type"] == "expense"]
 p = p_all[p_all["tx_type"] != "expense"]
 
@@ -32,13 +32,18 @@ c2.metric("To do: not yet labelled", int(unlabelled.sum()))
 c3.metric("Labelled", int((~unlabelled).sum()))
 c4.metric("Card expenses", len(cards))
 
-ill = illiquid_holdings(p_all)
 if ill:
     with st.expander(f"Illiquid investments from payments ({len(ill)})"):
-        st.caption(f"Payments categorised '{ILLIQUID}': cost = paid in minus distributions. Each appears on the "
-                   "Other holdings page (valued at cost until you enter a valuation there).")
-        table(pd.DataFrame(ill).rename(columns={"label": "fund", "cost": "net paid in", "last_date": "last payment"}),
-              whole=["payments"])
+        st.caption(f"Payments categorised '{ILLIQUID}', one holding per fund name: cost = paid in minus "
+                   "distributions, in the fund's currency. Payments in another currency are converted at that "
+                   "day's rate. Change a fund's currency on the Other holdings page.")
+        fd = pd.DataFrame(ill)[["label", "currency", "cost", "payments", "payment_currencies", "converted",
+                                "last_date"]]
+        table(fd.rename(columns={"label": "fund", "currency": "fund currency", "cost": "net paid in",
+                                 "payment_currencies": "paid in", "last_date": "last payment"}),
+              whole=["payments", "converted"])
+        if any(i["not_converted"] for i in ill):
+            st.warning("Some payments couldn't be converted (no exchange rate) and are left out of the cost.")
 
 # ------------------------------------------------------------- own-transfer suggestions
 ccys = tuple(sorted(set(p["currency"].dropna()) - {"GBP"}))

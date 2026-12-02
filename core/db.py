@@ -182,6 +182,12 @@ account_settings = Table(
     Column("base_currency", String(3)),      # your setting; overrides what the statement implies
 )
 
+other_accounts = Table(
+    "other_accounts", metadata,
+    Column("name", String(100), primary_key=True),   # the 'account' you give rows on Other holdings
+    Column("base_currency", String(3)),              # totals for that account are shown in it
+)
+
 tx_labels = Table(
     "tx_labels", metadata,
     Column("account_id", Integer, ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True),
@@ -605,32 +611,59 @@ def payments(engine: Engine) -> pd.DataFrame:
         return pd.read_sql(q, conn)
 
 
+def set_other_account_currency(engine: Engine, name: str, ccy: Optional[str]) -> None:
+    ccy = (ccy or "").strip().upper() or None
+    with engine.begin() as conn:
+        w = other_accounts.c.name == name
+        if conn.execute(select(other_accounts.c.name).where(w)).first():
+            conn.execute(update(other_accounts).where(w).values(base_currency=ccy))
+        else:
+            conn.execute(insert(other_accounts).values(name=name, base_currency=ccy))
+
+
+SYNC_NOTE = "Cost = paid in minus distributions (from payments). Enter the value when you get a valuation."
+
+
 def sync_illiquid(engine: Engine, items: List[dict]) -> int:
     """Keep 'illiquid' rows in manual_items in step with payments categorised as illiquid
     investments (e.g. private-equity capital calls). items: label, currency, cost, last_date.
-    New rows start valued at cost. Later, the cost follows the payments; the value follows
-    too unless you've entered a valuation of your own (value != previous cost). Returns rows changed."""
+    One row per fund (matched by name). New rows start valued at cost. Later, the cost
+    follows the payments; the value follows too unless you've entered a valuation of your
+    own (value != previous cost). Extra rows for the same fund that this sync created
+    earlier (e.g. one per payment currency) are merged away. Returns rows changed."""
+    from core.payments import fund_key
     n = 0
     with engine.begin() as conn:
+        rows = conn.execute(select(manual_items).where(manual_items.c.kind == "illiquid")).mappings().all()
+        by_key = {}
+        for r in rows:
+            by_key.setdefault(fund_key(r["label"]), []).append(r)
         for it in items:
-            w = and_(manual_items.c.kind == "illiquid", manual_items.c.label == it["label"],
-                     manual_items.c.currency == it["currency"])
-            row = conn.execute(select(manual_items).where(w)).mappings().first()
             cost = round(float(it["cost"]), 2)
-            if row is None:
+            same = by_key.get(it.get("key") or fund_key(it["label"]), [])
+            keep = next((r for r in same if r["currency"] == it["currency"]), same[0] if same else None)
+            for r in same:
+                if r is not keep and (r["notes"] or "").startswith("Cost = paid in"):
+                    conn.execute(delete(manual_items).where(manual_items.c.id == r["id"]))
+                    n += 1
+            if keep is None:
                 conn.execute(insert(manual_items).values(
                     kind="illiquid", label=it["label"], holder="Private funds", currency=it["currency"],
-                    value=cost, cost_basis=cost, valued_on=it.get("last_date"), active=True,
-                    notes="Cost = paid in minus distributions (from payments). Enter the value when you get a valuation."))
+                    value=cost, cost_basis=cost, valued_on=it.get("last_date"), active=True, notes=SYNC_NOTE))
                 n += 1
                 continue
-            if row["holder"] == "from payments":    # earlier default -> the bucket name
-                conn.execute(update(manual_items).where(w).values(holder="Private funds"))
-            if row["cost_basis"] is None or abs(row["cost_basis"] - cost) > 0.005:
-                vals = {"cost_basis": cost}
-                if row["cost_basis"] is None or abs((row["value"] or 0) - row["cost_basis"]) < 0.005:
+            vals = {}
+            if keep["holder"] == "from payments":    # earlier default -> the bucket name
+                vals["holder"] = "Private funds"
+            if keep["currency"] != it["currency"]:   # the fund's currency changed: cost (and untouched value) move
+                vals["currency"] = it["currency"]
+            if keep["cost_basis"] is None or abs(keep["cost_basis"] - cost) > 0.005 or "currency" in vals:
+                vals["cost_basis"] = cost
+                untouched = keep["cost_basis"] is None or abs((keep["value"] or 0) - keep["cost_basis"]) < 0.005
+                if untouched:
                     vals.update(value=cost, valued_on=it.get("last_date"))
-                conn.execute(update(manual_items).where(w).values(**vals))
+            if vals:
+                conn.execute(update(manual_items).where(manual_items.c.id == keep["id"]).values(**vals))
                 n += 1
     return n
 

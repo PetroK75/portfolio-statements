@@ -52,21 +52,80 @@ def with_defaults(p: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def illiquid_holdings(p: pd.DataFrame) -> list:
-    """One illiquid holding per fund (label, case-insensitive) and currency from payments
-    categorised as illiquid investments: cost = paid in minus distributions received."""
+def fund_key(label) -> str:
+    """Funds are matched by name, ignoring case and spacing."""
+    return " ".join(str(label).split()).upper()
+
+
+def illiquid_holdings(p: pd.DataFrame, currency_of: Optional[dict] = None,
+                      convert: Optional[Callable] = None) -> list:
+    """One illiquid holding per fund (by name) from payments categorised as illiquid
+    investments: cost = paid in minus distributions received, in the fund's currency.
+
+    currency_of: {fund_key: currency} — the currency you've given the fund (on Other
+    holdings); otherwise the currency most of its payments were in.
+    convert(amount, from_ccy, to_ccy, date): converts payments made in another currency
+    at that day's rate; without it they can't be converted and are left out (counted)."""
     if p.empty:
         return []
     x = p[p["category"] == ILLIQUID]
     if x.empty:
         return []
-    x = x.assign(key=x["label"].astype(str).str.strip().str.upper())
+    x = x.assign(key=x["label"].map(fund_key))
     out = []
-    for (k, ccy), g in x.groupby(["key", "currency"]):
+    for k, g in x.groupby("key"):
         g = g.sort_values("trade_date")
-        out.append({"label": str(g["label"].iloc[0]).strip(), "currency": ccy, "cost": -float(g["amount"].sum()),
-                    "last_date": pd.Timestamp(g["trade_date"].iloc[-1]).date(), "payments": len(g)})
+        counts = g.groupby("currency")["amount"].agg(["count", lambda a: a.abs().sum()])
+        counts.columns = ["n", "size"]
+        main = counts.sort_values(["n", "size"], ascending=False).index[0]
+        ccy = (currency_of or {}).get(k) or main
+        cost, converted, missing = 0.0, 0, 0
+        for r in g.itertuples():
+            if r.currency == ccy:
+                cost -= r.amount
+                continue
+            v = convert(r.amount, r.currency, ccy, pd.Timestamp(r.trade_date).date()) if convert else None
+            if v is None:
+                missing += 1
+            else:
+                cost -= v
+                converted += 1
+        out.append({"key": k, "label": " ".join(str(g["label"].iloc[0]).split()), "currency": ccy, "cost": cost,
+                    "last_date": pd.Timestamp(g["trade_date"].iloc[-1]).date(), "payments": len(g),
+                    "converted": converted, "not_converted": missing,
+                    "payment_currencies": ", ".join(sorted(g["currency"].unique()))})
     return out
+
+
+def sync_private_funds(engine) -> list:
+    """Bring the illiquid holdings on Other holdings in line with the payments.
+    Payments in another currency than the fund's are converted at that day's rate."""
+    from core import db, prices
+    from core.tax import gbp_rate
+    p = with_defaults(db.payments(engine))
+    x = p[p["category"] == ILLIQUID] if not p.empty else p
+    if x.empty:
+        return []
+    m = db.read_table(engine, db.manual_items)
+    currency_of = {}
+    if not m.empty:
+        m = m[m["kind"] == "illiquid"]
+        for k, g in m.groupby(m["label"].map(fund_key)):
+            if g["currency"].nunique() == 1:      # one row per fund: its currency is the fund's
+                currency_of[k] = g["currency"].iloc[0]
+    ccys = set(x["currency"]) | set(currency_of.values())
+    rates = {}
+    if len(ccys) > 1:
+        start = (pd.to_datetime(x["trade_date"]).min() - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
+        rates = prices.gbp_rates(tuple(sorted(ccys - {"GBP"})), start)
+
+    def convert(amount, frm, to, on):
+        a, b = gbp_rate(frm, on, rates), gbp_rate(to, on, rates)
+        return amount * a / b if a and b else None
+
+    items = illiquid_holdings(p, currency_of, convert)
+    db.sync_illiquid(engine, items)
+    return items
 
 
 def suggest_pairs(p: pd.DataFrame, days: int = 5, tolerance: float = 0.01, fx_tolerance: float = 0.02,

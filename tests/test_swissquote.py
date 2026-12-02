@@ -188,3 +188,42 @@ def test_new_columns_added_to_existing_tables(tmp_path):
     eng = db.make_engine(url)
     cols = {c["name"] for c in sa.inspect(eng).get_columns("account_settings")}
     assert {"display_name", "base_currency"} <= cols
+
+
+def test_one_fund_per_name_across_payment_currencies(tmp_path):
+    from core.payments import illiquid_holdings
+    p = pd.DataFrame([
+        dict(trade_date="2025-01-10", currency="USD", amount=-5000.0, label="Example Feeder Z1 SCSP", category="illiquid investment"),
+        dict(trade_date="2025-02-10", currency="USD", amount=-3000.0, label="Example Feeder Z1 Scsp", category="illiquid investment"),
+        dict(trade_date="2025-03-10", currency="EUR", amount=-1000.0, label="example feeder z1  scsp", category="illiquid investment"),
+    ])
+    conv = lambda a, f, t, d: a * 1.10 if (f, t) == ("EUR", "USD") else (a / 1.10 if (f, t) == ("USD", "EUR") else None)
+    [f] = illiquid_holdings(p, convert=conv)
+    assert f["currency"] == "USD" and f["cost"] == pytest.approx(9100) and f["converted"] == 1
+    [e] = illiquid_holdings(p, currency_of={f["key"]: "EUR"}, convert=conv)     # you set the fund to EUR
+    assert e["currency"] == "EUR" and e["cost"] == pytest.approx(8000 / 1.10 + 1000)
+    [m] = illiquid_holdings(p)                                                  # no rates: EUR one left out
+    assert m["cost"] == 8000 and m["not_converted"] == 1
+
+    # the extra row an earlier sync made per currency is merged into one
+    eng = db.make_engine(f"sqlite:///{tmp_path/'t.db'}")
+    with eng.begin() as c:
+        for ccy, v in (("USD", 8000), ("EUR", 1000)):
+            c.execute(db.manual_items.insert().values(kind="illiquid", label="Example Feeder Z1 SCSP", currency=ccy,
+                                                      value=v, cost_basis=v, holder="from payments", active=True,
+                                                      notes=db.SYNC_NOTE))
+    db.sync_illiquid(eng, [f])
+    rows = db.read_table(eng, db.manual_items)
+    assert len(rows) == 1 and rows.iloc[0].currency == "USD" and rows.iloc[0].value == pytest.approx(9100)
+    assert rows.iloc[0].holder == "Private funds"
+    db.sync_illiquid(eng, [e])          # currency changed to EUR: cost and untouched value follow
+    r = db.read_table(eng, db.manual_items).iloc[0]
+    assert r.currency == "EUR" and r.cost_basis == pytest.approx(round(8000 / 1.10 + 1000, 2)) and r.value == r.cost_basis
+
+
+def test_other_account_currency(tmp_path):
+    eng = db.make_engine(f"sqlite:///{tmp_path/'t.db'}")
+    db.set_other_account_currency(eng, "Private funds", "usd")
+    db.set_other_account_currency(eng, "Private funds", "EUR")
+    t = db.read_table(eng, db.other_accounts)
+    assert t.to_dict("records") == [{"name": "Private funds", "base_currency": "EUR"}]

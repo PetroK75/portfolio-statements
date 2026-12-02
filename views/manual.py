@@ -19,8 +19,8 @@ eng = engine()
 rep = reporting_currency()
 
 # payments to illiquid funds (private-equity feeders) are kept as illiquid holdings
-from core.payments import illiquid_holdings, with_defaults  # noqa: E402
-db.sync_illiquid(eng, illiquid_holdings(with_defaults(db.payments(eng))))
+from core.payments import sync_private_funds  # noqa: E402
+sync_private_funds(eng)
 df = db.read_table(eng, db.manual_items)
 if df.empty:
     df = pd.DataFrame(columns=[c.name for c in db.manual_items.columns])
@@ -58,13 +58,42 @@ if st.button("Save", type="primary"):
 # ------------------------------------------------------------- totals per account
 act = df[df["active"].astype(bool)] if len(df) else df
 if len(act):
+    acc_ccy = db.read_table(eng, db.other_accounts)
+    acc_ccy = {r.name: r.base_currency for r in acc_ccy.itertuples() if isinstance(r.base_currency, str)}
+    names = sorted({(h.strip() if isinstance(h, str) and h.strip() else "") for h in act["holder"]})
+    targets = {acc_ccy.get(n) or rep for n in names} | {rep}
     start = (pd.Timestamp.today() - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
-    closes = prices.closes(prices.needed_fx(set(act["currency"]), rep), start)
-    vc = value_cash(pd.DataFrame(), act, rep, closes)
-    vc["account"] = vc["account"].replace("", "(no account)")
-    tot = (vc.groupby("account", as_index=False)
-             .agg(items=("label", "count"), value=("value", "sum"), cost=("cost", lambda s: s.sum(min_count=1)))
-             .sort_values("value", ascending=False))
-    st.markdown(f"#### By account ({rep})")
-    table(tot.rename(columns={"value": f"value {rep}", "cost": f"cost {rep}"}),
-          whole=(f"value {rep}", f"cost {rep}", "items"))
+    fx = set()
+    for t in targets:
+        fx |= set(prices.needed_fx(set(act["currency"]), t))
+    closes = prices.closes(tuple(sorted(fx)), start)
+    rows = []
+    for n in names:
+        part = act[act["holder"].map(lambda h: (h.strip() if isinstance(h, str) and h.strip() else "")) == n]
+        base = acc_ccy.get(n) or rep
+        vb = value_cash(pd.DataFrame(), part, base, closes)
+        vr = value_cash(pd.DataFrame(), part, rep, closes)
+        rows.append({"account": n or "(no account)", "base currency": base, "items": len(part),
+                     "value": vb["value"].sum(), "cost": vb["cost"].sum(min_count=1),
+                     f"value {rep}": vr["value"].sum()})
+    st.markdown("#### By account")
+    st.caption("Each account's value and cost in its base currency (set below), and in your reporting currency. "
+               "Items in other currencies are converted at today's rate.")
+    tot = pd.DataFrame(rows).sort_values(f"value {rep}", ascending=False)
+    table(tot, whole=("value", "cost", f"value {rep}", "items"))
+
+    with st.expander("Base currency per account"):
+        cur = pd.DataFrame({"account": [n for n in names if n],
+                            "base_currency": [acc_ccy.get(n, "") for n in names if n]})
+        if cur.empty:
+            st.caption("Give rows an account first.")
+        else:
+            ced = st.data_editor(cur, hide_index=True, width="stretch", key="acc_ccy_ed", disabled=["account"],
+                                 column_config={"base_currency": st.column_config.SelectboxColumn(
+                                     "base currency", options=["", "EUR", "USD", "GBP", "CHF"],
+                                     help=f"Blank = your reporting currency ({rep})")})
+            if st.button("Save base currencies"):
+                for r in ced.itertuples():
+                    db.set_other_account_currency(eng, r.account, r.base_currency)
+                st.success("Saved.")
+                st.rerun()
