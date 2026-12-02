@@ -185,7 +185,8 @@ def value_cash(cash: pd.DataFrame, manual: pd.DataFrame, rep: str, closes: pd.Da
         for r in manual[manual["active"].astype(bool)].itertuples():
             f = fx_points(r.currency, rep, closes)
             cost = r.cost_basis * f[0] if pd.notna(r.cost_basis) else np.nan
-            rows.append(dict(bank="Other", account=r.holder or "", label=r.label,
+            holder = r.holder.strip() if isinstance(r.holder, str) and r.holder.strip() else ""
+            rows.append(dict(bank="Other", account=holder, label=r.label,
                              kind=r.kind, currency=r.currency, amount=r.value,
                              value=r.value * f[0], day_change=r.value * (f[0] - f[1]),
                              mtd_change=r.value * (f[0] - f[2]), cost=cost, as_of=r.valued_on))

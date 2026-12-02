@@ -144,7 +144,7 @@ def test_payment_defaults_and_illiquid_holdings(tmp_path):
     assert len(ill) == 1 and ill[0]["cost"] == 4000 and ill[0]["payments"] == 2   # 5,000 in, 1,000 back
     assert db.sync_illiquid(eng, ill) == 1
     m = db.read_table(eng, db.manual_items).iloc[0]
-    assert m.kind == "illiquid" and m.value == 4000 and m.cost_basis == 4000
+    assert m.kind == "illiquid" and m.value == 4000 and m.cost_basis == 4000 and m.holder == "Private funds"
     # a valuation you enter is kept when the cost moves; an untouched value follows the cost
     with eng.begin() as c:
         c.execute(db.manual_items.update().values(value=4500))

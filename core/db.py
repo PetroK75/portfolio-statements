@@ -619,11 +619,14 @@ def sync_illiquid(engine: Engine, items: List[dict]) -> int:
             cost = round(float(it["cost"]), 2)
             if row is None:
                 conn.execute(insert(manual_items).values(
-                    kind="illiquid", label=it["label"], holder="from payments", currency=it["currency"],
+                    kind="illiquid", label=it["label"], holder="Private funds", currency=it["currency"],
                     value=cost, cost_basis=cost, valued_on=it.get("last_date"), active=True,
                     notes="Cost = paid in minus distributions (from payments). Enter the value when you get a valuation."))
                 n += 1
-            elif row["cost_basis"] is None or abs(row["cost_basis"] - cost) > 0.005:
+                continue
+            if row["holder"] == "from payments":    # earlier default -> the bucket name
+                conn.execute(update(manual_items).where(w).values(holder="Private funds"))
+            if row["cost_basis"] is None or abs(row["cost_basis"] - cost) > 0.005:
                 vals = {"cost_basis": cost}
                 if row["cost_basis"] is None or abs((row["value"] or 0) - row["cost_basis"]) < 0.005:
                     vals.update(value=cost, valued_on=it.get("last_date"))
