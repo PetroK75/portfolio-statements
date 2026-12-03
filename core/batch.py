@@ -25,7 +25,7 @@ def analyse(eng, files: List[Tuple[str, bytes]]):
             except ValueError:
                 pass
     items, skipped, batch_sha = [], [], set()
-    groups = {}
+    groups, pending = {}, []
     for fname, raw in files:
         sha = hashlib.sha256(raw).hexdigest()
         if sha in batch_sha:
@@ -42,28 +42,42 @@ def analyse(eng, files: List[Tuple[str, bytes]]):
         try:
             if hasattr(parser, "merge"):
                 one = parser.parse_one(raw, fname)
-                groups.setdefault((parser.NAME, one.account_ref), {"parser": parser, "parts": [], "shas": [],
-                                                                   "names": []})
-                g = groups[(parser.NAME, one.account_ref)]
-                g["parts"].append(one); g["shas"].append(sha); g["names"].append(fname)
+                pending.append((parser, one, sha, fname))
                 continue
             ps = parser.parse(raw, fname)
         except Exception as e:  # never echo file contents
             skipped.append((fname, f"couldn't be read ({type(e).__name__}: {e})"))
             continue
         items.append({"names": [fname], "parser": parser, "st": ps, "sha": sha})
-    saved = None
+    # files that need merging (e.g. HL): place each in its account, then merge per account
+    saved = db.all_transactions(eng) if pending else pd.DataFrame()
+
+    def saved_txs(bank, acct):
+        from core.models import Transaction
+        if saved.empty:
+            return []
+        mine = saved[(saved["bank"] == bank) & (saved["account_ref"] == acct)]
+        return [Transaction(pd.Timestamp(r.trade_date).date(), r.tx_type, r.currency, r.amount or 0.0,
+                            instrument_key=r.instrument_key, symbol=r.symbol, description=r.description or "",
+                            quantity=r.quantity if pd.notna(r.quantity) else None,
+                            price=r.price if pd.notna(r.price) else None) for r in mine.itertuples()]
+
+    for parser in {id(pp): pp for pp, *_ in pending}.values():
+        mine = [x for x in pending if x[0] is parser]
+        if hasattr(parser, "resolve"):
+            accts = set(saved.loc[saved["bank"] == parser.BANK, "account_ref"]) if not saved.empty else set()
+            parser.resolve([one for _, one, _, _ in mine], {a: saved_txs(parser.BANK, a) for a in accts})
+        for _, one, sha, fname in mine:
+            if hasattr(parser, "resolve") and getattr(one, "product", "x") is None:
+                skipped.append((fname, "can't tell which HL account this is (ISA, SIPP…): it has no product "
+                                       "clue and isn't linked to another file. Upload it together with the same "
+                                       "year's files of that account."))
+                continue
+            g = groups.setdefault((parser.NAME, one.account_ref), {"parser": parser, "parts": [], "shas": [],
+                                                                   "names": []})
+            g["parts"].append(one); g["shas"].append(sha); g["names"].append(fname)
     for (pname, acct), g in groups.items():
-        if saved is None:
-            saved = db.all_transactions(eng)
-        ctx = []
-        if not saved.empty:
-            from core.models import Transaction
-            mine = saved[(saved["bank"] == g["parts"][0].bank) & (saved["account_ref"] == acct)]
-            ctx = [Transaction(pd.Timestamp(r.trade_date).date(), r.tx_type, r.currency, r.amount or 0.0,
-                               instrument_key=r.instrument_key, symbol=r.symbol, description=r.description or "",
-                               quantity=r.quantity if pd.notna(r.quantity) else None,
-                               price=r.price if pd.notna(r.price) else None) for r in mine.itertuples()]
+        ctx = saved_txs(g["parts"][0].bank, acct)
         ps = g["parser"].merge(g["parts"], context=ctx)
         ps.file_shas = g["shas"]
         items.append({"names": g["names"], "parser": g["parser"], "st": ps,

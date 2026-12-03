@@ -51,6 +51,18 @@ def option_parts(instrument_key: str):
     return None
 
 
+def name_queries(name: str) -> List[str]:
+    """Search texts for a security known only by name: share-class details dropped
+    ('Ordinary 10p', 'USD0.01', '(Dist)'), then also without legal-form words."""
+    q = re.sub(r"\s+(Ordinary|Ord|ORD)\b.*$", "", name)
+    q = re.sub(r"\(.*?(\)|$)", " ", q)                                   # (Dist), (CDI), cut-off brackets
+    q = re.sub(r"\b[A-Z]{3}\d+(\.\d+)?\b|\b\d+(\.\d+)?p\b|\bShares\b", " ", q)    # USD0.01, 2.5p
+    q = re.sub(r"\s+(GBP|USD|EUR)\s*$", "", " ".join(q.split()))
+    plain = " ".join(re.sub(r"\b(ICAV|SICAV|PLC|plc|Plc|Inc|Ltd|Limited|N\.?V\.?|S\.?A\.?)\b", " ", q).split())
+    no_plc = " ".join(re.sub(r"\b(PLC|plc|Plc)\b", " ", q).split())
+    return [x for x in dict.fromkeys([no_plc, plain, q]) if x]
+
+
 def find_ticker(row: dict, lk: Lookups) -> tuple:
     """(ticker or None, how) for one instrument row with keys
     instrument_key, symbol, isin, currency."""
@@ -80,13 +92,11 @@ def find_ticker(row: dict, lk: Lookups) -> tuple:
     if sym and ":" not in sym and " " not in sym and lk.check(sym, ccy):
         return sym, "bank symbol"
     if key.startswith("HL:") and sym:
-        # HL gives only the security's name: search Yahoo by name (share class words dropped)
-        q = re.sub(r"\s+(Ordinary|Ord|ORD)\b.*$", "", sym).strip()
-        q = re.sub(r"\s+(GBP|USD|EUR)$", "", q).strip()
-        plain = re.sub(r"\b(ICAV|SICAV|PLC|plc|Plc|Inc|Ltd|Limited|Group|N\.?V\.?|S\.?A\.?)\b", " ", q)
-        for query in dict.fromkeys([" ".join(plain.split()), q]):
+        # HL gives only the security's name: search Yahoo by name, accept only a listing quoted in
+        # the holding's currency (pounds/pence), so a same-named foreign stock isn't picked
+        for query in name_queries(sym):
             t = lk.search_isin(query, ccy)
-            if t:
+            if t and lk.check(t, ccy):
                 return t, "name search"
     return None, "no Yahoo listing found in " + (ccy or "?")
 

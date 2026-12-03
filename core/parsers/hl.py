@@ -13,6 +13,14 @@ capital account by 'Transfer to Capital Account').
   file, so they're identified by name (map the Yahoo ticker once on the Mapping page).
 - Transfers between the capital and income accounts are internal ('internal'): they move
   cash within the account and aren't payments.
+- The file doesn't name the product, and one client number covers all of them (ISA, SIPP,
+  Fund & Share account). The product is read from clues (the fee line 'HL Stocks & Shares
+  ISA' / 'HL SIPP', ISA 'Subscription' or 'SIPP Contribution' rows); files without a clue
+  are linked to ones with a clue by the monthly income -> capital sweep (same date and
+  amount) or by holding the same securities (resolve()). Each product is its own account;
+  the ISA keeps the plain 'HL <client>' reference it was first imported under.
+- SIPP rows: contributions, the HMRC tax relief claim ('SIPP Contribution Claim'), overseas
+  dividends ('OVR CR'), trading-offer commission refunds.
 """
 from __future__ import annotations
 
@@ -30,7 +38,30 @@ NAME = "hl_transactions_csv"
 HEADER = ["Trade date", "Settle date", "Reference", "Description", "Unit cost (p)", "Quantity", "Value (£)"]
 
 TRADE = re.compile(r"^(?P<name>.*?)\s+(?P<qty>[\d,]+(?:\.\d+)?)\s+@\s+(?P<px>[\d,]+(?:\.\d+)?)\s*$")
-DIVIDEND = re.compile(r"^(?P<name>.*?)\s+Dividend Payment\s*$", re.I)
+DIVIDEND = re.compile(r"^(?P<name>.*?)\s+(?:Overseas\s+)?Dividend(?:\s+Pay(?:ment)?)?\s*$", re.I)
+PRODUCTS = {"ISA": "", "SIPP": " SIPP", "F&S": " Fund & Share"}       # account reference suffix
+WRAPPER = {"ISA": "ISA", "SIPP": "SIPP", "F&S": "taxable"}
+
+
+def _product_clue(ref: str, desc: str) -> Optional[str]:
+    d = desc.lower()
+    if ref.upper() == "MANAGE FEE":
+        if "isa" in d:
+            return "ISA"
+        if "sipp" in d:
+            return "SIPP"
+        if "fund & share" in d or "fund and share" in d:
+            return "F&S"
+    if "sipp contribution" in d:
+        return "SIPP"
+    if re.search(r"\b(opening|topup|top up|transfer) subscription\b", d):
+        return "ISA"
+    return None
+
+
+def account_ref(client: str, product: Optional[str]) -> str:
+    base = f"HL {client}" if client else "HL"
+    return base + PRODUCTS.get(product, " (product unknown)")
 
 
 def _text(raw: bytes) -> str:
@@ -94,7 +125,7 @@ def parse_one(raw: bytes, file_name: str = "") -> ParsedStatement:
     client = re.sub(r"\D", "", _meta(rows, "Client Number"))
     warnings: List[str] = []
     txs: List[Transaction] = []
-    mentions_isa = False
+    clues = set()
     for r in rows[hi + 1:]:
         if not r or not r[0].strip():
             continue
@@ -105,8 +136,9 @@ def parse_one(raw: bytes, file_name: str = "") -> ParsedStatement:
             continue
         ref, desc = r[2].strip(), " ".join(r[3].split())
         px_p, qty, val = _num(r[4]), _num(r[5]), _num(r[6]) or 0.0
-        if "stocks & shares isa" in desc.lower():
-            mentions_isa = True
+        c = _product_clue(ref, desc)
+        if c:
+            clues.add(c)
         # identity from the row's content (HL's own reference for trades)
         ext = "|".join([r[0].strip(), r[1].strip(), ref, desc, r[4].strip(), r[5].strip(), r[6].strip()])
         up = ref.upper()
@@ -121,7 +153,7 @@ def parse_one(raw: bytes, file_name: str = "") -> ParsedStatement:
                                    quantity=q if buy else -q, price=price,
                                    fees=round(abs(val) - q * price, 2) if buy else round(q * price - val, 2),
                                    external_id=f"{ref}|{d}"))
-        elif up == "ST DIV" or DIVIDEND.match(desc):
+        elif up in ("ST DIV", "OVR CR") or DIVIDEND.match(desc):
             dm = DIVIDEND.match(desc)
             name = dm.group("name") if dm else desc
             txs.append(Transaction(d, "dividend", "GBP", val, instrument_key=_key(name), symbol=name,
@@ -131,9 +163,15 @@ def parse_one(raw: bytes, file_name: str = "") -> ParsedStatement:
             txs.append(Transaction(d, "interest", "GBP", val, description=desc, external_id=ext))
         elif up == "MANAGE FEE":
             txs.append(Transaction(d, "fee", "GBP", val, description="HL management fee", external_id=ext))
+        elif up == "COMMISSION" or "offer refund" in desc.lower():
+            txs.append(Transaction(d, "fee", "GBP", val, description=desc, external_id=ext))      # refund (+)
+        elif re.fullmatch(r"SP\d*", up) or "contribution claim" in desc.lower():
+            txs.append(Transaction(d, "deposit", "GBP", val, description="SIPP tax relief (HMRC): " + desc,
+                                   external_id=ext))
         elif desc.lower().startswith(("transfer to capital account", "transfer from income account")):
             txs.append(Transaction(d, "internal", "GBP", val, description=desc, external_id=ext))
-        elif up in ("CARD WEB", "FPC", "TRANSFER") or "subscription" in desc.lower() or desc.lower().startswith(
+        elif up in ("CARD WEB", "FPC", "TRANSFER") or "subscription" in desc.lower() \
+                or "contribution" in desc.lower() or desc.lower().startswith(
                 ("product transfer", "transfer from", "transfer to")):
             txs.append(Transaction(d, "deposit" if val >= 0 else "withdrawal", "GBP", val, description=desc,
                                    external_id=ext))
@@ -142,12 +180,56 @@ def parse_one(raw: bytes, file_name: str = "") -> ParsedStatement:
                 txs.append(Transaction(d, "other", "GBP", val, description=desc, external_id=ext))
             warnings.append(f"Unrecognised row '{ref}' on {d}.")
     dates = [t.trade_date for t in txs]
-    st = ParsedStatement(bank=BANK, account_ref=f"HL {client}" if client else "HL", base_currency="GBP",
+    product = next(iter(clues)) if len(clues) == 1 else None
+    if len(clues) > 1:
+        warnings.append(f"This file mentions more than one HL product ({', '.join(sorted(clues))}).")
+    st = ParsedStatement(bank=BANK, account_ref=account_ref(client, product), base_currency="GBP",
                          period_start=min(dates) if dates else None, period_end=max(dates) if dates else date.today(),
                          transactions=txs, warnings=warnings)
-    st.wrapper = "ISA" if mentions_isa else None
+    st.wrapper = WRAPPER.get(product)
     st.files = [file_name]
+    st.client, st.product = client, product
     return st
+
+
+def resolve(parts: List[ParsedStatement], saved: Optional[Dict[str, List[Transaction]]] = None) -> None:
+    """Give files without a product clue the product of a file they're linked to: the
+    income -> capital sweep (same date, opposite amount) or the same securities. `saved`:
+    transactions already saved, per HL account reference. Updates parts in place; files
+    that still can't be placed keep the 'product unknown' reference."""
+    def sweeps(txs):
+        return {(t.trade_date, round(t.amount, 2)) for t in txs if t.tx_type == "internal"}
+
+    def secs(txs):
+        return {t.instrument_key for t in txs if t.instrument_key}
+
+    known = []        # (product, sweeps, securities)
+    for p in parts:
+        if getattr(p, "product", None):
+            known.append((p.product, sweeps(p.transactions), secs(p.transactions)))
+    for ref, txs in (saved or {}).items():
+        prod = next((k for k, suf in PRODUCTS.items() if ref.endswith(suf) and (suf or not re.search(r"\D$", ref))),
+                    None)
+        if prod:
+            known.append((prod, sweeps(txs), secs(txs)))
+    changed = True
+    while changed:
+        changed = False
+        for p in parts:
+            if getattr(p, "product", None):
+                continue
+            sw, sc = sweeps(p.transactions), secs(p.transactions)
+            mirror = {(d, -a) for d, a in sw}
+            # the sweep is the strong link (same date and amount); shared securities only if it's unambiguous
+            hits = {prod for prod, ksw, ksc in known if mirror & ksw}
+            if not hits:
+                hits = {prod for prod, ksw, ksc in known if sc & ksc}
+            if len(hits) == 1:
+                p.product = hits.pop()
+                p.account_ref = account_ref(p.client, p.product)
+                p.wrapper = WRAPPER[p.product]
+                known.append((p.product, sw, sc))
+                changed = True
 
 
 def rebuild(txs: List[Transaction]):

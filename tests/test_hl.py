@@ -71,3 +71,65 @@ def test_batch_import_then_newer_file_alone(tmp_path):
     assert not items and all("already imported" in why for _, why in skipped)
     # internal sweeps aren't payments; the subscription is
     assert list(db.payments(eng)["tx_type"]) == ["deposit"]
+
+
+SIPP_CAP = HEAD + "\n".join([
+    '"11/12/2024","11/12/2024","MANAGE FEE","HL SIPP To A/C 00C0000000000","n/a","n/a","-4.00"',
+    '"03/12/2024","03/12/2024","Transfer","Transfer from Income Account","n/a","n/a","80.00"',
+    '"20/06/2024","22/06/2024","B000000009","Example Airlines SA Ord EUR0.10 (CDI) 1000 @  300.00","300.00","1,000.000000","-3011.95"',
+    '"15/06/2024","15/06/2024","SP000000001","SIPP Contribution Claim","n/a","n/a","500.00"',
+    '"01/06/2024","01/06/2024","Card Web","Sipp Contribution","n/a","n/a","2000.00"',
+    '"01/05/2024","01/05/2024","COMMISSION","Trading Offer Refund From 01/04/2024 To 30/04/2024","n/a","n/a","5.95"',
+]) + "\n"
+SIPP_INC = HEAD + "\n".join([       # no product clue in this one
+    '"03/12/2024","03/12/2024","Transfer","Transfer to Capital Account","n/a","n/a","-80.00"',
+    '"01/12/2024","01/12/2024","OVR CR","Example Airlines SA Ord EUR0.10 (CDI) Overseas Dividend Payment","n/a","1,000.000000","80.00"',
+]) + "\n"
+
+
+def test_sipp_rows_and_clue():
+    st = hl.parse_one(enc(SIPP_CAP), "s")
+    assert st.product == "SIPP" and st.account_ref == "HL 1234567 SIPP" and st.wrapper == "SIPP" and not st.warnings
+    by = {t.description.split(":")[0]: t for t in st.transactions}
+    assert by["SIPP tax relief (HMRC)"].tx_type == "deposit" and by["SIPP tax relief (HMRC)"].amount == 500
+    refund = next(t for t in st.transactions if "Refund" in t.description)
+    assert refund.tx_type == "fee" and refund.amount == pytest.approx(5.95)
+    inc = hl.parse_one(enc(SIPP_INC), "i")
+    assert inc.product is None and inc.account_ref.endswith("(product unknown)")
+    div = next(t for t in inc.transactions if t.tx_type == "dividend")
+    buy = next(t for t in st.transactions if t.tx_type == "buy")
+    assert div.instrument_key == buy.instrument_key           # overseas dividend names the same security
+
+
+def test_isa_and_sipp_with_one_client_number_become_two_accounts(tmp_path):
+    eng = db.make_engine(f"sqlite:///{tmp_path/'t.db'}")
+    files = [("isa_cap.csv", enc(CAP_2024)), ("isa_inc.csv", enc(INC_2024)), ("sipp_cap.csv", enc(SIPP_CAP)),
+             ("sipp_inc.csv", enc(SIPP_INC))]
+    items, skipped = batch.analyse(eng, files)
+    assert not skipped and len(items) == 2
+    by = {it["st"].account_ref: it for it in items}
+    assert set(by) == {"HL 1234567", "HL 1234567 SIPP"}
+    assert sorted(by["HL 1234567 SIPP"]["names"]) == ["sipp_cap.csv", "sipp_inc.csv"]    # linked by the sweep
+    assert all(it["st"].all_checks_ok for it in items)
+    for it in items:
+        db.save_statement(eng, it["st"], ",".join(it["names"]), it["sha"], "hl")
+    acc = db.accounts_overview(eng).set_index("account_ref")
+    assert acc.loc["HL 1234567", "wrapper"] == "ISA" and acc.loc["HL 1234567 SIPP", "wrapper"] == "SIPP"
+
+
+def test_clue_less_file_alone_is_placed_by_saved_history_or_held_back(tmp_path):
+    eng = db.make_engine(f"sqlite:///{tmp_path/'t.db'}")
+    items, skipped = batch.analyse(eng, [("sipp_inc.csv", enc(SIPP_INC))])
+    assert not items and "can't tell which HL account" in skipped[0][1]
+    items, _ = batch.analyse(eng, [("sipp_cap.csv", enc(SIPP_CAP))])
+    db.save_statement(eng, items[0]["st"], "sipp_cap.csv", items[0]["sha"], "hl")
+    items, skipped = batch.analyse(eng, [("sipp_inc.csv", enc(SIPP_INC))])
+    assert not skipped and items[0]["st"].account_ref == "HL 1234567 SIPP"
+
+
+def test_name_queries_drop_share_class_details():
+    from core.automap import name_queries
+    assert name_queries("XY Group plc Ordinary 5p")[0] == "XY Group"
+    assert "Examplecap Frontier Opportunity Fund" in name_queries("Examplecap Frontier Opportunity Fund Ltd USD0.01")
+    assert "Example Airlines" in name_queries("Example Airlines SA Ord EUR0.10 (CD")
+    assert "Exampleshares Example Internet UCITS ETF" in name_queries("Exampleshares ICAV Example Internet UCITS ETF GBP")
