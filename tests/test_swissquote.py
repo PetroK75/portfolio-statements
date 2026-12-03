@@ -227,3 +227,39 @@ def test_other_account_currency(tmp_path):
     db.set_other_account_currency(eng, "Private funds", "EUR")
     t = db.read_table(eng, db.other_accounts)
     assert t.to_dict("records") == [{"name": "Private funds", "base_currency": "EUR"}]
+
+
+def test_reimport_with_comments_and_newer_rows_keeps_labels(tmp_path):
+    """Rows saved by the earlier, position-based ids are re-matched by content; your
+    comments become labels unless you've set one; a newer row is the only new one."""
+    eng = db.make_engine(f"sqlite:///{tmp_path/'t.db'}")
+    first = swissquote.parse(SPEND.encode())
+    db.save_statement(eng, first, "a.csv", "e" * 64, swissquote.NAME)
+    # make the saved rows look like an earlier version saved them (old position-based ids)
+    with eng.begin() as c:
+        for t, fp in db.statement_fingerprints(first):
+            old = db._legacy_fp(t, first.account_ref)
+            if old:
+                c.execute(db.transactions.update().where(db.transactions.c.fingerprint == fp).values(fingerprint=old))
+    p = db.payments(eng)
+    unnamed = p[p.description.str.contains("not given")].sort_values("trade_date")
+    kept = unnamed.iloc[0]
+    db.save_label(eng, int(kept.account_id), kept.fingerprint, "Set in the app", "income")
+
+    # the same history with a Comment column, plus a newer row at the top (positions shift)
+    lines = SPEND.strip().splitlines()
+    hdr = lines[0] + ";Comment"
+    body = [l + (";my note" if (";Payment;;;" in l) else ";") for l in lines[1:]]
+    newer = "25-03-2025 10:00:00;7000013;Transaction card;;Example Shop;;1;0;0;0;-10.0;141940.0;USD;"
+    again = "\n".join([hdr, newer] + body) + "\n"
+    st = swissquote.parse(again.encode())
+    pv = db.preview_transactions(eng, st)
+    assert pv["new"] == 1 and pv["notes"] == 2 and pv["notes_to_labels"] == 1 and pv["notes_differ"] == 1
+    res = db.save_statement(eng, st, "b.csv", "f" * 64, swissquote.NAME)
+    assert res["transactions_new"] == 1 and res["labels_from_comments"] == 1
+    p2 = db.payments(eng)
+    assert len(db.all_transactions(eng)) == len(first.transactions) + 1
+    lab = p2[p2.label == "Set in the app"]
+    assert len(lab) == 1 and lab.iloc[0].trade_date == kept.trade_date and lab.iloc[0].amount == kept.amount
+    assert (p2.label == "my note").sum() == 1
+    assert db.preview_transactions(eng, swissquote.parse(again.encode()))["new"] == 0     # stable from now on

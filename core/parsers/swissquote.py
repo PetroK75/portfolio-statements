@@ -14,6 +14,10 @@ Quantity; Unit price; Costs; Accrued Interest; Net Amount; Balance; Currency.
   'Name' when Swissquote gives one; the rest are labelled on the Payments page.
 - Card spending ('Transaction card', 'Card subscription fee') is booked as 'expense'
   (merchant in 'Name').
+- Rows are identified by their content (order #, date and time, type, security, name,
+  amounts, balance), not their position, so a longer re-export matches what's saved.
+- Columns you add yourself (e.g. a comment) become the transaction's label, unless the
+  same text is on every row.
 - Bond events: 'Coupon' is interest; 'Redemption' comes as two rows (shares removed,
   cash paid) and is booked as one disposal.
 - Excel exports with the same columns are read too. Each account is identified by
@@ -139,6 +143,26 @@ def parse(raw: bytes, file_name: str = "") -> ParsedStatement:
         i = ix[col]
         return r[i].strip() if i < len(r) else ""
 
+    # columns you added (comments): any beyond Swissquote's own, unless one value fills every row
+    std = {ix[h] for h in HEADER}
+    body = [r for r in rows[1:] if any(c.strip() for c in r)]
+    width = max((len(r) for r in body), default=len(hdr))
+    note_cols = []
+    for i in range(width):
+        if i in std:
+            continue
+        vals = [r[i].strip() for r in body if i < len(r) and r[i].strip()]
+        if vals and not (len(vals) == len(body) and len(set(vals)) == 1):
+            note_cols.append(i)
+
+    def note_of(r) -> Optional[str]:
+        parts = [r[i].strip() for i in note_cols if i < len(r) and r[i].strip()]
+        return " · ".join(parts) or None
+
+    def _n(v):
+        x = _num(v)
+        return "" if x is None else repr(round(x, 6))
+
     recs = []
     for n, r in enumerate(rows[1:]):
         if not any(c.strip() for c in r):
@@ -179,7 +203,11 @@ def parse(raw: bytes, file_name: str = "") -> ParsedStatement:
             cash_sum[ccy] += net
         if bal is not None:
             last_balance[ccy] = bal
-        ext = f"{order}:{n}"         # order # + row: stable across re-exports of the same history
+        # identity from the row's content, so it doesn't change when a re-export has more rows
+        ext = "|".join([order, dt.strftime("%Y%m%d%H%M%S"), t, isin or sym, name, _n(g(r, "Quantity")),
+                        _n(g(r, "Unit price")), _n(g(r, "Net Amount")), _n(g(r, "Balance")), ccy])
+        legacy = f"{order}:{n}"      # what earlier versions used (position in the file)
+        n_before = len(txs)
 
         if t == "Buy" and key:
             qty[key] += q
@@ -220,7 +248,7 @@ def parse(raw: bytes, file_name: str = "") -> ParsedStatement:
                                    description=f"Coupon: {name or sym}", external_id=ext))
         elif t == "Redemption" and key:
             red = redemptions.setdefault((key, d), {"q": 0.0, "net": 0.0, "ext": ext, "ccy": ccy,
-                                                    "sym": sym, "name": name})
+                                                    "sym": sym, "name": name, "legacy": legacy})
             if net is None and q < 0:
                 red["q"] += -q
                 if qty[key] > 0:
@@ -270,11 +298,19 @@ def parse(raw: bytes, file_name: str = "") -> ParsedStatement:
             if net:
                 txs.append(Transaction(d, "other", ccy, net, symbol=name or sym or None, description=t, external_id=ext))
             warnings.append(f"Unrecognised transaction type '{t}' on {d}.")
+        note = note_of(r)
+        for x in txs[n_before:]:
+            if x.external_id and x.external_id.startswith(ext.split(":wht")[0]) and x.external_id != order:
+                x.legacy_external_id = legacy + x.external_id[len(ext):]
+            x.note = x.note or note
+        if t == "Redemption" and key and note:
+            redemptions[(key, d)].setdefault("note", note)
 
     for (key, d), red in redemptions.items():
         txs.append(Transaction(d, "sell", red["ccy"], red["net"], instrument_key=key, symbol=red["name"] or red["sym"],
                                description=f"Redemption {red['q']:g} {red['sym']}", quantity=-red["q"],
-                               price=(red["net"] / red["q"]) if red["q"] else None, external_id=red["ext"]))
+                               price=(red["net"] / red["q"]) if red["q"] else None, external_id=red["ext"],
+                               legacy_external_id=red.get("legacy"), note=red.get("note")))
     txs.sort(key=lambda x: x.trade_date)
 
     # ---- holdings rebuilt from quantities

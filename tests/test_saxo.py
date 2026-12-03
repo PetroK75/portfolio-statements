@@ -86,11 +86,11 @@ def test_suggest_yahoo():
 def test_overlapping_exports_dedupe(raw, tmp_path):
     engine = db.make_engine(f"sqlite:///{tmp_path/'t.db'}")
     st = saxo.parse(raw)
-    assert db.preview_transactions(engine, st) == {"total": 15, "duplicates": 0, "new": 15}
+    assert {k: v for k, v in db.preview_transactions(engine, st).items() if k in ("total", "duplicates", "new")} == {"total": 15, "duplicates": 0, "new": 15}
     db.save_statement(engine, st, "a.xlsx", "a" * 64, saxo.NAME)
     # a later export overlapping the same days plus one new booking
     later = saxo.parse(fx.build(fx.ROWS + [fx.row("04-10-2026", fx.EUR, "Client Custody Fee", -3)]))
-    assert db.preview_transactions(engine, later) == {"total": 16, "duplicates": 15, "new": 1}
+    assert {k: v for k, v in db.preview_transactions(engine, later).items() if k in ("total", "duplicates", "new")} == {"total": 16, "duplicates": 15, "new": 1}
     r = db.save_statement(engine, later, "b.xlsx", "b" * 64, saxo.NAME)
     assert r["transactions_new"] == 1 and len(db.all_transactions(engine)) == 16
     assert db.find_duplicate_transactions(engine).empty

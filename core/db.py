@@ -288,6 +288,92 @@ def statement_fingerprints(st: ParsedStatement):
     return out
 
 
+def _legacy_fp(t, account_ref: str) -> Optional[str]:
+    """The fingerprint an earlier version of the parser gave this transaction."""
+    if not t.legacy_external_id:
+        return None
+    import dataclasses
+    return dataclasses.replace(t, external_id=t.legacy_external_id).fingerprint(account_ref)
+
+
+def _content_key(trade_date, tx_type, currency, amount, instrument_key, quantity) -> tuple:
+    return (str(pd.Timestamp(trade_date).date()), tx_type, currency, round(float(amount or 0), 2),
+            instrument_key or "", round(float(quantity or 0), 6))
+
+
+def _match_legacy(conn, account_id: Optional[int], st: ParsedStatement, fps, existing: set) -> list:
+    """Rows saved by an earlier version of the parser (different fingerprint) that are the
+    same transactions as rows in this file: (new fingerprint, saved fingerprint) pairs.
+    Matched on content — date, type, currency, amount, security, quantity — one to one, and
+    only against saved rows this file doesn't already match, so nothing gets cross-wired
+    even if rows moved in the file. Prefers the saved row with the old-style id."""
+    if account_id is None:
+        return []
+    todo = [(t, fp) for t, fp in fps if fp not in existing and t.legacy_external_id]
+    if not todo:
+        return []
+    current = {fp for _, fp in fps}
+    pool = {}
+    for r in conn.execute(select(transactions.c.fingerprint, transactions.c.trade_date, transactions.c.tx_type,
+                                 transactions.c.currency, transactions.c.amount, transactions.c.instrument_key,
+                                 transactions.c.quantity).where(transactions.c.account_id == account_id)
+                          .order_by(transactions.c.id)):
+        if r.fingerprint in current:
+            continue
+        k = _content_key(r.trade_date, r.tx_type, r.currency, r.amount, r.instrument_key, r.quantity)
+        pool.setdefault(k, []).append(r.fingerprint)
+    pairs = []
+    for t, fp in todo:
+        cands = pool.get(_content_key(t.trade_date, t.tx_type, t.currency, t.amount, t.instrument_key, t.quantity))
+        if not cands:
+            continue
+        old = _legacy_fp(t, st.account_ref)
+        pick = old if old in cands else cands[0]
+        cands.remove(pick)
+        pairs.append((fp, pick))
+    return pairs
+
+
+def _remap_legacy(conn, account_id: int, st: ParsedStatement, fps, existing: set) -> int:
+    """Move matched earlier-version rows (and their labels) to the current fingerprint, so
+    they're recognised as already imported. Returns rows moved."""
+    pairs = _match_legacy(conn, account_id, st, fps, existing)
+    for fp, old in pairs:
+        conn.execute(update(transactions).where(and_(transactions.c.account_id == account_id,
+                                                     transactions.c.fingerprint == old)).values(fingerprint=fp))
+        lw = and_(tx_labels.c.account_id == account_id, tx_labels.c.fingerprint == old)
+        if conn.execute(select(tx_labels.c.fingerprint).where(lw)).first():
+            if conn.execute(select(tx_labels.c.fingerprint).where(and_(tx_labels.c.account_id == account_id,
+                                                                      tx_labels.c.fingerprint == fp))).first():
+                conn.execute(delete(tx_labels).where(lw))
+            else:
+                conn.execute(update(tx_labels).where(lw).values(fingerprint=fp))
+        existing.discard(old)
+        existing.add(fp)
+    return len(pairs)
+
+
+def _notes_plan(conn, account_id: Optional[int], fps) -> dict:
+    """What your comments in the file would do: become labels (no label yet / same text),
+    or be skipped because you've set a different label in the app."""
+    labels = {}
+    if account_id is not None:
+        labels = {r.fingerprint: r.label for r in conn.execute(
+            select(tx_labels.c.fingerprint, tx_labels.c.label).where(tx_labels.c.account_id == account_id))}
+    add, same, differ = [], 0, 0
+    for t, fp in fps:
+        if not t.note:
+            continue
+        cur = labels.get(fp)
+        if cur is None or not str(cur).strip():
+            add.append((fp, t.note))
+        elif str(cur).strip() == t.note.strip():
+            same += 1
+        else:
+            differ += 1
+    return {"add": add, "same": same, "differ": differ}
+
+
 def _existing_fingerprints(conn, account_id: Optional[int]) -> set:
     if account_id is None:
         return set()
@@ -301,9 +387,15 @@ def preview_transactions(engine: Engine, st: ParsedStatement) -> dict:
         row = conn.execute(select(accounts.c.id).where(
             and_(accounts.c.bank == st.bank, accounts.c.account_ref == st.account_ref))).first()
         existing = _existing_fingerprints(conn, row.id if row else None)
-    fps = statement_fingerprints(st)
-    dup = sum(1 for _, fp in fps if fp in existing)
-    return {"total": len(fps), "duplicates": dup, "new": len(fps) - dup}
+        fps = statement_fingerprints(st)
+        pairs = _match_legacy(conn, row.id if row else None, st, fps, existing)
+        moved = {fp: old for fp, old in pairs}
+        dup = sum(1 for _, fp in fps if fp in existing or fp in moved)
+        # comments are planned against labels saved under either fingerprint
+        notes = _notes_plan(conn, row.id if row else None, [(t, moved.get(fp, fp)) for t, fp in fps])
+    return {"total": len(fps), "duplicates": dup, "new": len(fps) - dup,
+            "notes": sum(1 for t, _ in fps if t.note), "notes_to_labels": len(notes["add"]),
+            "notes_same": notes["same"], "notes_differ": notes["differ"]}
 
 
 def find_duplicate_transactions(engine: Engine) -> pd.DataFrame:
@@ -383,8 +475,10 @@ def save_statement(engine: Engine, st: ParsedStatement, file_name: str, file_sha
             ])
 
         existing = _existing_fingerprints(conn, account_id)
+        fps = statement_fingerprints(st)
+        remapped = _remap_legacy(conn, account_id, st, fps, existing)
         new_tx = []
-        for t, fp in statement_fingerprints(st):
+        for t, fp in fps:
             if fp in existing:
                 continue
             existing.add(fp)
@@ -398,12 +492,24 @@ def save_statement(engine: Engine, st: ParsedStatement, file_name: str, file_sha
         if new_tx:
             conn.execute(insert(transactions), new_tx)
 
+        # your comments in the file become labels where you haven't set one in the app
+        notes = _notes_plan(conn, account_id, fps)
+        for fp, text in notes["add"]:
+            w = and_(tx_labels.c.account_id == account_id, tx_labels.c.fingerprint == fp)
+            if conn.execute(select(tx_labels.c.fingerprint).where(w)).first():
+                conn.execute(update(tx_labels).where(w).values(label=text, updated_at=_now()))
+            else:
+                conn.execute(insert(tx_labels).values(account_id=account_id, fingerprint=fp, label=text))
+
     return {
         "import_id": import_id,
         "positions": len(st.positions),
         "cash": len(st.cash),
         "transactions_new": len(new_tx),
         "transactions_skipped": len(st.transactions) - len(new_tx),
+        "transactions_rematched": remapped,
+        "labels_from_comments": len(notes["add"]),
+        "comments_kept_app_label": notes["differ"],
     }
 
 

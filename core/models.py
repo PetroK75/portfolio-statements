@@ -61,6 +61,8 @@ class Transaction:
     realized_pnl: Optional[float] = None
     settle_date: Optional[date] = None
     external_id: Optional[str] = None       # bank's own id (e.g. Saxo Trade ID), if any
+    legacy_external_id: Optional[str] = None  # the id an earlier version of the parser used (re-matched on import)
+    note: Optional[str] = None              # your comment from the file; becomes the label unless you set one
 
     def fingerprint(self, account_ref: str) -> str:
         """Deterministic id so re-importing an overlapping statement does not

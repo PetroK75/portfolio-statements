@@ -106,6 +106,15 @@ else:
     if pv["duplicates"]:
         st.info(f"{pv['duplicates']} of {pv['total']} transactions were already imported from an earlier "
                 "statement. They will be skipped, not saved twice.")
+    if pv.get("notes"):
+        msg = (f"{pv['notes']} transaction(s) carry your own comments. {pv['notes_to_labels']} will become labels "
+               "(shown on the Payments page for money in and out).")
+        if pv["notes_same"]:
+            msg += f" {pv['notes_same']} already match the label you have."
+        if pv["notes_differ"]:
+            msg += (f" {pv['notes_differ']} differ from a label you've set in the app — the app's label is kept "
+                    "(change it on the Payments page if the comment is better).")
+        st.info(msg)
 
     st.markdown("#### Checks against statement totals")
     checks = pd.DataFrame([{
@@ -146,7 +155,9 @@ else:
             st.success(
                 f"Saved: {res['positions']} positions, {res['cash']} cash balances, "
                 f"{res['transactions_new']} new transactions "
-                f"({res['transactions_skipped']} duplicates skipped)."
+                f"({res['transactions_skipped']} duplicates skipped)"
+                + (f", {res['labels_from_comments']} labels from your comments" if res.get("labels_from_comments") else "")
+                + "."
             )
             st.session_state.pop("parsed", None)
             st.cache_data.clear()
