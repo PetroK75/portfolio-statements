@@ -12,6 +12,7 @@ from core.automap import option_parts
 from core.tax import (Disposal, OptionFlow, Trade, YearSummary, gbp_rate, losses_carried_forward, match_options,
                       match_security, summarise, tax_year, to_gbp)
 
+GILT = __import__("re").compile(r"\bTREASURY\b.*\bGILT\b", __import__("re").I)
 INCOME_TYPES = {"dividend": "Dividends", "withholding_tax": "Foreign tax withheld", "interest": "Interest"}
 
 
@@ -75,6 +76,17 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
     is_opt = is_opt.astype(bool).values if len(trades) else []
     options = trades.loc[is_opt] if len(trades) else trades
     trades = trades.loc[~is_opt] if len(trades) else trades
+    # UK gilts are exempt from capital gains tax (their interest is income)
+    gilt = trades["instrument_key"].map(lambda k: isinstance(k, str) and bool(GILT.search(k))).astype(bool).values \
+        if len(trades) else []
+    if len(trades) and gilt.any():
+        rep.notes.append(f"{int(gilt.sum())} gilt trade(s) left out of capital gains: UK gilts are exempt from "
+                         "capital gains tax (the interest they pay is shown under income).")
+        trades = trades.loc[~gilt]
+    # cash takeovers: the whole holding is disposed of; quantity filled in below once acquisitions are known
+    tko = trades[(trades["tx_type"] == "sell") & trades["quantity"].isna()
+                 & trades["description"].astype(str).str.startswith("Takeover")] if len(trades) else trades
+    trades = trades.drop(tko.index) if len(tko) else trades
     unlinked = trades[trades["instrument_key"].isna() | trades["quantity"].isna()]
     if len(unlinked):
         rep.notes.append(f"{len(unlinked)} share trade(s) couldn't be linked to a security and are left out of "
@@ -183,6 +195,19 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
             acq[r.instrument_key].append(Trade(_d(r.lot_date), float(q), float(r.gbp_cost), label,
                                                ccy="GBP", amount_ccy=float(r.gbp_cost), fx=1.0))
             rep.names.setdefault(r.instrument_key, r.description)
+
+    for r in tko.itertuples():
+        d = _d(r.trade_date)
+        q = sum(t.qty for t in acq.get(r.instrument_key, []) if t.date <= d) \
+            - sum(t.qty for t in disp.get(r.instrument_key, []) if t.date <= d)
+        v = gbp(abs(r.amount), r.currency, d)
+        rep.names.setdefault(r.instrument_key, r.symbol)
+        if q <= 1e-9 or v is None:
+            rep.notes.append(f"{r.symbol}: takeover payment on {d:%d %b %Y} but no shares known before it — add an "
+                             "opening lot (date, cost, quantity) for them.")
+            continue
+        disp[r.instrument_key].append(Trade(d, q, v, f"takeover (whole holding, {q:g})", ccy=r.currency or "GBP",
+                                            amount_ccy=abs(r.amount), fx=gbp_rate(r.currency, d, rates)))
 
     lot_keys = set(lots["instrument_key"].dropna()) if not lots.empty else set()
     needed = [xfer_name[k] for k in xfer_qty if k not in lot_keys]

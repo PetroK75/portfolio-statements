@@ -50,6 +50,9 @@ def lots_section(up):
     if not tx_all.empty:
         x = tx_all[tx_all["tx_type"] == "transfer_in"].dropna(subset=["instrument_key"])
         cands.update({r.instrument_key: r.symbol or r.instrument_key for r in x.itertuples()})
+        # holdings that left by a cash takeover without a purchase in the statements also need a cost
+        t = tx_all[(tx_all["tx_type"] == "sell") & tx_all["description"].astype(str).str.startswith("Takeover")]
+        cands.update({r.instrument_key: r.symbol or r.instrument_key for r in t.dropna(subset=["instrument_key"]).itertuples()})
     if not pos_all.empty and not cands:
         cands.update({r.instrument_key: r.description for r in pos_all.drop_duplicates("instrument_key").itertuples()})
     if not cands:

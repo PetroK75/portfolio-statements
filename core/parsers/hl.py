@@ -43,20 +43,23 @@ PRODUCTS = {"ISA": "", "SIPP": " SIPP", "F&S": " Fund & Share"}       # account 
 WRAPPER = {"ISA": "ISA", "SIPP": "SIPP", "F&S": "taxable"}
 
 
-def _product_clue(ref: str, desc: str) -> Optional[str]:
+def _product_clues(ref: str, desc: str):
+    """(strong clue, fee clue) for one row. The fee line names the product the fee is FOR,
+    and the Fund & Share account can pay the ISA's and SIPP's fees, so fee lines are only a
+    weak clue (several products' fees in one file = the account paying them, Fund & Share)."""
     d = desc.lower()
+    fee = None
     if ref.upper() == "MANAGE FEE":
-        if "isa" in d:
-            return "ISA"
-        if "sipp" in d:
-            return "SIPP"
-        if "fund & share" in d or "fund and share" in d:
-            return "F&S"
+        fee = "ISA" if "isa" in d else "SIPP" if "sipp" in d else \
+            "F&S" if ("fund & share" in d or "fund and share" in d) else None
+    strong = None
     if "sipp contribution" in d:
-        return "SIPP"
-    if re.search(r"\b(opening|topup|top up|transfer) subscription\b", d):
-        return "ISA"
-    return None
+        strong = "SIPP"
+    elif re.search(r"\b(opening|topup|top up|transfer) subscription\b", d):
+        strong = "ISA"
+    elif "vantage fund receipt" in d or re.search(r"product transfer to hl (stocks & shares isa|sipp)", d):
+        strong = "F&S"
+    return strong, fee
 
 
 def account_ref(client: str, product: Optional[str]) -> str:
@@ -125,7 +128,7 @@ def parse_one(raw: bytes, file_name: str = "") -> ParsedStatement:
     client = re.sub(r"\D", "", _meta(rows, "Client Number"))
     warnings: List[str] = []
     txs: List[Transaction] = []
-    clues = set()
+    strong, fees = set(), set()
     for r in rows[hi + 1:]:
         if not r or not r[0].strip():
             continue
@@ -136,9 +139,11 @@ def parse_one(raw: bytes, file_name: str = "") -> ParsedStatement:
             continue
         ref, desc = r[2].strip(), " ".join(r[3].split())
         px_p, qty, val = _num(r[4]), _num(r[5]), _num(r[6]) or 0.0
-        c = _product_clue(ref, desc)
-        if c:
-            clues.add(c)
+        sc, fc = _product_clues(ref, desc)
+        if sc:
+            strong.add(sc)
+        if fc:
+            fees.add(fc)
         # identity from the row's content (HL's own reference for trades)
         ext = "|".join([r[0].strip(), r[1].strip(), ref, desc, r[4].strip(), r[5].strip(), r[6].strip()])
         up = ref.upper()
@@ -161,6 +166,21 @@ def parse_one(raw: bytes, file_name: str = "") -> ParsedStatement:
                                    external_id=ext))
         elif up == "INTEREST":
             txs.append(Transaction(d, "interest", "GBP", val, description=desc, external_id=ext))
+        elif up == "INT CR" or re.search(r"\binterest payment\b", desc, re.I):
+            # coupon on a bond / gilt held: interest income linked to the security
+            name = re.sub(r"\s+Interest Payment.*$", "", desc, flags=re.I)
+            txs.append(Transaction(d, "interest", "GBP", val, instrument_key=_key(name), symbol=name,
+                                   description=f"Coupon: {name}", external_id=ext))
+        elif up == "TKO CR" or "takeover payment" in desc.lower():
+            # cash takeover: the whole holding is disposed of for this amount (quantity filled in when
+            # the holding is known, otherwise on the Tax page from an opening lot)
+            name = re.sub(r"\s+(Net\s+)?Takeover Payment.*$", "", desc, flags=re.I)
+            txs.append(Transaction(d, "sell", "GBP", val, instrument_key=_key(name), symbol=name,
+                                   description=f"Takeover (whole holding): {name}", quantity=qty and -qty,
+                                   external_id=ext))
+        elif up == "FPD" or "payment to client bank" in desc.lower():
+            txs.append(Transaction(d, "withdrawal" if val <= 0 else "deposit", "GBP", val,
+                                   description="Paid to your bank account", external_id=ext))
         elif up == "MANAGE FEE":
             txs.append(Transaction(d, "fee", "GBP", val, description="HL management fee", external_id=ext))
         elif up == "COMMISSION" or "offer refund" in desc.lower():
@@ -180,9 +200,15 @@ def parse_one(raw: bytes, file_name: str = "") -> ParsedStatement:
                 txs.append(Transaction(d, "other", "GBP", val, description=desc, external_id=ext))
             warnings.append(f"Unrecognised row '{ref}' on {d}.")
     dates = [t.trade_date for t in txs]
-    product = next(iter(clues)) if len(clues) == 1 else None
-    if len(clues) > 1:
-        warnings.append(f"This file mentions more than one HL product ({', '.join(sorted(clues))}).")
+    if len(strong) == 1:
+        product = next(iter(strong))
+    elif len(strong) > 1:
+        product = None
+        warnings.append(f"This file has signs of more than one HL product ({', '.join(sorted(strong))}).")
+    elif len(fees) > 1:
+        product = "F&S"          # pays several products' fees: the Fund & Share account
+    else:
+        product = next(iter(fees)) if fees else None
     st = ParsedStatement(bank=BANK, account_ref=account_ref(client, product), base_currency="GBP",
                          period_start=min(dates) if dates else None, period_end=max(dates) if dates else date.today(),
                          transactions=txs, warnings=warnings)
@@ -279,6 +305,18 @@ def merge(parts: List[ParsedStatement], context: Optional[List[Transaction]] = N
     # saved history not in these files (matched on content) completes the picture
     def ck(t):
         return (t.trade_date, t.tx_type, round(t.amount or 0, 2), round(t.quantity or 0, 6), t.instrument_key or "")
+    # a takeover pays out the whole holding: take the quantity from the history where it's known
+    for t in txs:
+        if t.tx_type == "sell" and t.quantity is None and t.description.startswith("Takeover"):
+            held = sum((x.quantity or 0) for x in txs + list(context or []) if x.instrument_key == t.instrument_key
+                       and x.trade_date <= t.trade_date and x.tx_type in ("buy", "sell", "transfer_in", "transfer_out")
+                       and x is not t)
+            if held > 0:
+                t.quantity = -held
+            else:
+                warnings.append(f"Takeover payment on {t.trade_date:%d %b %Y} for {t.symbol}: these files don't show "
+                                "the shares being bought. Add an opening lot (date, cost, quantity) for them so the "
+                                "Tax page can work out the gain.")
     mine = {ck(t) for t in txs}
     full = sorted(txs + [t for t in (context or []) if ck(t) not in mine], key=lambda t: t.trade_date)
     positions, cash, negative = rebuild(full)

@@ -133,3 +133,39 @@ def test_name_queries_drop_share_class_details():
     assert "Examplecap Frontier Opportunity Fund" in name_queries("Examplecap Frontier Opportunity Fund Ltd USD0.01")
     assert "Example Airlines" in name_queries("Example Airlines SA Ord EUR0.10 (CD")
     assert "Exampleshares Example Internet UCITS ETF" in name_queries("Exampleshares ICAV Example Internet UCITS ETF GBP")
+
+
+FS_CAP = HEAD + "\n".join([
+    '"10/12/2025","10/12/2025","MANAGE FEE","HL Stocks & Shares ISA To A/C 00C0000000000","n/a","n/a","-3.75"',
+    '"10/12/2025","10/12/2025","MANAGE FEE","HL SIPP To A/C 00C0000000000","n/a","n/a","-4.00"',
+    '"20/10/2025","20/10/2025","TKO CR","Example Foods plc ORD GBP0.005 Net Takeover Payment","n/a","n/a","1800.00"',
+    '"22/04/2025","22/04/2025","INT CR","Treasury 4.5% 07/09/2034 Gilt Interest Payment Bulk","n/a","n/a","225.00"',
+    '"03/03/2025","05/03/2025","S000000021","Treasury 4.5% 07/09/2034 Gilt 5000 @  99.00","99.00","5,000.000000","4950.00"',
+    '"02/01/2025","04/01/2025","B000000020","Treasury 4.5% 07/09/2034 Gilt 10000 @  97.00","97.00","10,000.000000","-9700.00"',
+    '"01/01/2025","01/01/2025","FPD","Payment to Client Bank A/C:000000/******00","n/a","n/a","-500.00"',
+    '"01/12/2024","01/12/2024","Card Web","Vantage Fund Receipt","n/a","n/a","15000.00"',
+]) + "\n"
+
+
+def test_fund_and_share_paying_other_fees_gilts_and_takeover(tmp_path):
+    st = hl.parse_one(enc(FS_CAP), "fs")
+    assert st.product == "F&S" and st.account_ref == "HL 1234567 Fund & Share" and st.wrapper == "taxable"
+    kinds = {t.description.split(":")[0]: t.tx_type for t in st.transactions}
+    assert kinds["Paid to your bank account"] == "withdrawal" and kinds["Coupon"] == "interest"
+    tko = next(t for t in st.transactions if t.description.startswith("Takeover"))
+    assert tko.tx_type == "sell" and tko.quantity is None
+    merged = hl.merge([st])
+    assert any("Takeover payment" in w for w in merged.warnings)
+    # tax: gilt gain left out; the takeover uses an opening lot's quantity and cost
+    import pandas as pd
+    from core.tax_report import build, year_buckets
+    tx = pd.DataFrame([dict(account_id=1, trade_date=t.trade_date, tx_type=t.tx_type, instrument_key=t.instrument_key,
+                            quantity=t.quantity, amount=t.amount, currency="GBP", symbol=t.symbol,
+                            description=t.description) for t in st.transactions])
+    lots = pd.DataFrame([dict(lot_date="2021-06-01", gbp_cost=1000.0, basis="purchased", description="Example Foods",
+                              quantity=500.0, instrument_key=tko.instrument_key, notes=None)])
+    rep = build(tx, pd.DataFrame(), lots, pd.DataFrame(), {}, commissions=None)
+    b = year_buckets(rep, "2025/26")
+    assert b["Shares – gains"] == pytest.approx(800)               # £1,800 takeover - £1,000 cost; gilt excluded
+    assert any("gilt" in n for n in rep.notes)
+    assert b["Interest received"] == pytest.approx(225)          # gilt coupon is income (22 Apr 2025 -> 2025/26)
