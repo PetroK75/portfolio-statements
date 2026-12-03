@@ -281,3 +281,10 @@ def gbp_rates(currencies: Tuple[str, ...], start: str) -> Dict[str, pd.Series]:
         if col in c.columns:
             out[x] = c[col].dropna()
     return out
+
+
+@st.cache_data(ttl=4 * 3600, show_spinner="Fetching UK gilt prices…")
+def gilt_prices() -> dict:
+    """HL's public UK gilt price table (see core/gilts.py), at most every 4 hours."""
+    from core import gilts
+    return gilts.fetch()

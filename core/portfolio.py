@@ -94,7 +94,7 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
             same_month = pd.Timestamp(r.as_of).to_period("M") == today_ts.to_period("M")
             stmt_px = (mv / units) if pd.notna(mv) and units else np.nan
             p_m = stmt_px if same_month else np.nan          # MTD only known from a statement this month
-            src = "live" if om["basis"] == "mid" else "model"
+            src = om.get("source") or ("live" if om["basis"] == "mid" else "model")
             price_date = pd.Timestamp(om["as_of"])
             shown_price = p_last
             i = om.get("inputs", {})
@@ -165,7 +165,8 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
             unrealised=v_now - cost if pd.notna(cost) else np.nan,
             cost_overridden=(r.account_id, r.instrument_key) in cost_ovr or (None, r.instrument_key) in cost_ovr,
             as_of=r.as_of,
-            price_as_of=(price_date if src in ("live", "model", "none (value 0)") else pd.Timestamp(r.as_of)).date(),
+            price_as_of=(price_date if src in ("live", "model", "none (value 0)", "HL gilt price")
+                         else pd.Timestamp(r.as_of)).date(),
             stale=bool(src == "live" and np.busday_count(price_date.date(), today_ts.date()) > STALE_BUSINESS_DAYS),
             pricing=note or ("Yahoo close" if src == "live" else "statement value"),
         ))

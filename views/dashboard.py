@@ -48,6 +48,21 @@ for k in sorted(held):
         px, d = stmt_px.get(k, (None, None))
         opt_specs.append((k, und, exp.isoformat(), strike, pc, c, px, d))
 marks = prices.option_marks(tuple(opt_specs)) if opt_specs else {}
+# UK gilts (not on Yahoo): HL's public gilt prices, matched by coupon and maturity, unless you mapped a ticker
+from core import gilts  # noqa: E402
+gilt_held = {}
+if not pos.empty:
+    for r in pos.drop_duplicates("instrument_key").itertuples():
+        gid = gilts.gilt_id(f"{r.instrument_key} {r.symbol}")
+        if gid and not tick_of.get(r.instrument_key):
+            gilt_held[r.instrument_key] = gid
+if gilt_held:
+    gp = prices.gilt_prices()
+    for k, gid in gilt_held.items():
+        g = gp.get(gid)
+        if g:
+            marks[k] = {"price": g["price"] / 100.0, "prev": None, "basis": "HL gilt price (clean, 15-min delayed)",
+                        "as_of": pd.Timestamp.today().date(), "source": "HL gilt price", "inputs": {}}
 mapped = tuple(sorted({t for k, t in tick_of.items() if k in held and t != automap.NO_PRICE
                        and not prices.is_option_symbol(t) and not automap.option_parts(k)}))
 qccy = prices.quote_currencies(mapped) if mapped else {}
