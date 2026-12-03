@@ -227,7 +227,7 @@ def test_workbook_has_all_sheets():
     import io, openpyxl
     wb = openpyxl.load_workbook(io.BytesIO(workbook(_rep(), "2024/25")))
     assert wb.sheetnames == ["All years", "Summary", "Disposals", "Proceeds", "Cost matching", "S104 pools", "Options (closed)",
-                             "Option cash flows", "Income", "Income summary"]
+                             "Option cash flows", "Commissions", "Income", "Income summary"]
     assert wb["Disposals"].max_row == 2 and wb["Cost matching"].max_row == 3
 
 
@@ -354,3 +354,28 @@ def test_crypto_dust_withdrawals_not_flagged():
     rep = build(tx, pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), RATES)
     note = [n for n in rep.notes if "no matching transfer in" in n]
     assert len(note) == 1 and note[0].startswith("1 transfer")
+
+
+def test_commissions_from_payments_reduce_gains():
+    from core.tax_report import tax_years, year_buckets
+    rates = {"USD": pd.Series([0.80], index=pd.to_datetime(["2020-01-01"]))}
+    tx = _tx([
+        (1, "2023-05-01", "buy", "US0000000001", 100, -1000, "USD", "AAA", ""),    # £800
+        (1, "2024-06-01", "sell", "US0000000001", -100, 1500, "USD", "AAA", ""),   # £1,200 -> gain £400
+    ])
+    comm = pd.DataFrame([
+        dict(account_id=1, trade_date="2024-09-01", currency="USD", amount=-100.0, label="Example Adviser",
+             account_name="SQ main"),                                               # -£80, 2024/25
+        dict(account_id=1, trade_date="2025-05-01", currency="GBP", amount=-50.0, label="Example Adviser",
+             account_name="SQ main"),                                               # -£50, 2025/26 (no disposals)
+        dict(account_id=2, trade_date="2024-09-01", currency="GBP", amount=-999.0, label="ISA fee",
+             account_name="ISA"),                                                   # exempt account: left out
+    ])
+    wr = pd.DataFrame([{"account_id": 1, "wrapper": "taxable"}, {"account_id": 2, "wrapper": "ISA"}])
+    rep = build(tx, pd.DataFrame(), pd.DataFrame(), wr, rates, commissions=comm)
+    b = year_buckets(rep, "2024/25")
+    assert b["Commissions (from Payments)"] == pytest.approx(-80)
+    assert b["Net gain / loss for the year"] == pytest.approx(320)
+    b2 = year_buckets(rep, "2025/26")
+    assert b2["Commissions (from Payments)"] == pytest.approx(-50) and b2["Losses carried forward"] == pytest.approx(50)
+    assert "2025/26" in tax_years(rep) and len(rep.commissions) == 2

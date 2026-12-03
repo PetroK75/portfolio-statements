@@ -30,6 +30,8 @@ class TaxReport:
     option_closes: pd.DataFrame = field(default_factory=pd.DataFrame)   # matched results (recognised on close)
     options_open: pd.DataFrame = field(default_factory=pd.DataFrame)    # still-open option positions
     option_years: Dict[str, dict] = field(default_factory=dict)         # tax year -> gains/losses/net
+    commissions: pd.DataFrame = field(default_factory=pd.DataFrame)     # payments labelled 'commission', in £
+    commission_years: Dict[str, float] = field(default_factory=dict)    # tax year -> total (negative = cost)
     totals: dict = field(default_factory=dict)                          # tax year -> shares + options YearSummary
 
 
@@ -38,7 +40,9 @@ def _d(x) -> date:
 
 
 def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFrame,
-          wrappers: pd.DataFrame, rates: Dict[str, pd.Series]) -> TaxReport:
+          wrappers: pd.DataFrame, rates: Dict[str, pd.Series], commissions: pd.DataFrame = None) -> TaxReport:
+    """commissions: payments you've categorised 'commission' (account_id, trade_date, currency,
+    amount, label, account_name); set against capital gains in the tax year they were paid."""
     rep = TaxReport()
     tx = transactions.copy() if not transactions.empty else pd.DataFrame(
         columns=["account_id", "trade_date", "tx_type", "instrument_key", "quantity", "amount", "currency", "symbol"])
@@ -51,6 +55,8 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
         if exempt:
             rep.notes.append(f"{len(exempt)} account(s) marked ISA/SIPP/exempt are excluded.")
             tx = tx[~tx["account_id"].isin(exempt)]
+            if commissions is not None and not commissions.empty:
+                commissions = commissions[~commissions["account_id"].isin(exempt)]
             if not positions.empty:
                 positions = positions[~positions["account_id"].isin(exempt)]
 
@@ -196,12 +202,28 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
                                  "known acquisition — cost missing (add an opening lot).")
     rep.disposals.sort(key=lambda d: (d.date, d.security))
     rep.years = summarise(rep.disposals)
-    for yr in sorted(set(rep.years) | set(rep.option_years)):
+
+    # ---- commissions you've labelled on the Payments page: allowable costs against gains
+    crow = []
+    for r in (commissions.itertuples() if commissions is not None and not commissions.empty else []):
+        d = _d(r.trade_date)
+        v = gbp(r.amount, r.currency, d)
+        if v is None:
+            continue
+        crow.append({"tax_year": tax_year(d), "date": d, "paid to / what": str(getattr(r, "label", "") or ""),
+                     "account": str(getattr(r, "account_name", "") or ""), "currency": r.currency,
+                     "amount_ccy": r.amount, "fx": gbp_rate(r.currency, d, rates), "gbp": v})
+    rep.commissions = pd.DataFrame(crow, columns=["tax_year", "date", "paid to / what", "account", "currency",
+                                                  "amount_ccy", "fx", "gbp"])
+    rep.commission_years = rep.commissions.groupby("tax_year")["gbp"].sum().to_dict() if crow else {}
+
+    for yr in sorted(set(rep.years) | set(rep.option_years) | set(rep.commission_years)):
         sh, op = rep.years.get(yr), rep.option_years.get(yr, {})
         rep.totals[yr] = YearSummary(yr, disposals=(sh.disposals if sh else 0) + op.get("flows", 0),
                                      proceeds=sh.proceeds if sh else 0.0, cost=sh.cost if sh else 0.0,
                                      gains=(sh.gains if sh else 0.0) + op.get("gains", 0.0),
-                                     losses=(sh.losses if sh else 0.0) + op.get("losses", 0.0))
+                                     losses=(sh.losses if sh else 0.0) + op.get("losses", 0.0),
+                                     commissions=rep.commission_years.get(yr, 0.0))
     rep.losses = losses_carried_forward(rep.totals)
 
     # ---- income
@@ -320,6 +342,7 @@ def workbook(rep: TaxReport, year: str) -> bytes:
         ("Shares: losses £", round(y.losses, 2) if y else 0), ("Shares: net £", round(y.net, 2) if y else 0),
         ("Options: positions closed", o.get("flows", 0)), ("Options: gains £", round(o.get("gains", 0), 2)),
         ("Options: losses £", round(o.get("losses", 0), 2)), ("Options: net £", round(o.get("net", 0), 2)),
+        ("Commissions (from Payments) £", round(rep.commission_years.get(year, 0.0), 2)),
         ("Total gains £", round(t.gains, 2) if t else 0), ("Total losses £", round(t.losses, 2) if t else 0),
         ("Total net gain/loss £", round(t.net, 2) if t else 0),
         ("Losses brought forward £", round(lc.get("losses_bf", 0), 2)),
@@ -350,6 +373,9 @@ def workbook(rep: TaxReport, year: str) -> bytes:
             xw, sheet_name="Options (closed)", index=False)
         rep.options[rep.options["tax_year"] == year].drop(columns=["tax_year"]).to_excel(
             xw, sheet_name="Option cash flows", index=False)
+        cm = rep.commissions
+        (cm[cm["tax_year"] == year].drop(columns=["tax_year"]) if not cm.empty else pd.DataFrame()).to_excel(
+            xw, sheet_name="Commissions", index=False)
         inc.to_excel(xw, sheet_name="Income", index=False)
         (inc.groupby("kind", as_index=False)["gbp"].sum() if not inc.empty else pd.DataFrame()).to_excel(
             xw, sheet_name="Income summary", index=False)
@@ -453,6 +479,7 @@ BUCKETS = [
     ("Capital gains", "Shares – losses"),
     ("Capital gains", "Options – gains"),
     ("Capital gains", "Options – losses"),
+    ("Capital gains", "Commissions (from Payments)"),
     ("Capital gains", "Net gain / loss for the year"),
     ("Capital gains", "Losses brought forward"),
     ("Capital gains", "Losses used"),
@@ -477,6 +504,7 @@ def year_buckets(rep: TaxReport, year: str) -> Dict[str, float]:
         "Shares – losses": y.losses if y else 0.0,
         "Options – gains": o.get("gains", 0.0),
         "Options – losses": o.get("losses", 0.0),
+        "Commissions (from Payments)": rep.commission_years.get(year, 0.0),
         "Net gain / loss for the year": t.net if t else 0.0,
         "Losses brought forward": lc.get("losses_bf", 0.0),
         "Losses used": lc.get("used", 0.0),
@@ -486,7 +514,8 @@ def year_buckets(rep: TaxReport, year: str) -> Dict[str, float]:
 
 
 def tax_years(rep: TaxReport) -> List[str]:
-    return sorted(set(rep.years) | set(rep.option_years) | set(rep.income["tax_year"].dropna()))
+    return sorted(set(rep.years) | set(rep.option_years) | set(rep.commission_years)
+                  | set(rep.income["tax_year"].dropna()))
 
 
 def buckets_pivot(rep: TaxReport) -> pd.DataFrame:

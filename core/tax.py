@@ -163,10 +163,11 @@ class YearSummary:
     cost: float = 0.0
     gains: float = 0.0
     losses: float = 0.0
+    commissions: float = 0.0     # costs you've labelled 'commission' on the Payments page (negative)
 
     @property
     def net(self) -> float:
-        return self.gains + self.losses
+        return self.gains + self.losses + self.commissions
 
 
 def losses_carried_forward(years: Dict[str, "YearSummary"]) -> Dict[str, dict]:

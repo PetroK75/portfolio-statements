@@ -7,7 +7,8 @@ import re
 
 import pandas as pd
 
-CATEGORIES = ["own transfer", "income", "spending", "illiquid investment", "tax", "gift", "other"]
+CATEGORIES = ["own transfer", "income", "spending", "illiquid investment", "commission", "tax", "gift", "other"]
+COMMISSION = "commission"       # set against capital gains on the Tax page, in the tax year paid
 ILLIQUID = "illiquid investment"
 # counterparties that are private-fund vehicles (capital calls / distributions): feeder funds and
 # Luxembourg special limited partnerships (SCSp). Any other payment can be set to this category by hand.

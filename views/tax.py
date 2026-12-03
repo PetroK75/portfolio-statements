@@ -7,6 +7,7 @@ import pandas as pd
 import streamlit as st
 
 from core import db, prices
+from core.payments import COMMISSION, with_defaults
 from core.state import engine
 from core.tax_report import (BUCKETS, build, buckets_pivot, disposals_table, matching_table, pool_table,
                               proceeds_table, tax_years, workbook, year_buckets, year_end)
@@ -67,7 +68,13 @@ if not (tx.empty and lots.empty):
     ccys = tuple(sorted(set(tx.get("currency", pd.Series(dtype=str)).dropna()) - {"GBP"}))
     first = pd.to_datetime(tx["trade_date"]).min() if not tx.empty else pd.Timestamp("2017-01-01")
     rates = prices.gbp_rates(ccys, (first - pd.Timedelta(days=10)).strftime("%Y-%m-%d")) if ccys else {}
-    rep = build(tx, pos, lots, wrappers, rates)
+    pays = with_defaults(db.payments(eng))
+    comm = pays[pays["category"] == COMMISSION] if not pays.empty else pays
+    cc = set(comm["currency"].dropna()) - {"GBP"} - set(ccys) if not comm.empty else set()
+    if cc:
+        ccys = tuple(sorted(set(ccys) | cc))
+        rates = prices.gbp_rates(ccys, (first - pd.Timedelta(days=10)).strftime("%Y-%m-%d"))
+    rep = build(tx, pos, lots, wrappers, rates, commissions=comm)
     years = tax_years(rep)
 
 st.title("Tax (UK)")
@@ -113,7 +120,8 @@ else:
         a1.metric("Net chargeable gain", gbp(b["Net chargeable gain (before annual exempt amount)"]),
                   help="After losses, before the annual exempt amount.")
         a2.metric("Gains", gbp(b["Shares – gains"] + b["Options – gains"]))
-        a3.metric("Losses", gbp(b["Shares – losses"] + b["Options – losses"]))
+        a3.metric("Losses", gbp(b["Shares – losses"] + b["Options – losses"] + b["Commissions (from Payments)"]),
+                  help=f"Includes commissions from Payments: {gbp(b['Commissions (from Payments)'])}")
         a4.metric("Losses carried forward", gbp(b["Losses carried forward"]),
                   help=f"Brought forward: {gbp(b['Losses brought forward'])}; used: {gbp(b['Losses used'])}")
         i1, i2, i3, i4 = st.columns(4)
@@ -170,6 +178,15 @@ else:
         with st.expander(f"Options still open ({len(rep.options_open)}) — not taxed until closed"):
             show(rep.options_open)
 
+    cm = rep.commissions[rep.commissions["tax_year"] == year].drop(columns=["tax_year"]) \
+        if not rep.commissions.empty else pd.DataFrame()
+    st.markdown(f"##### Commissions (from Payments)  ·  {gbp(b['Commissions (from Payments)'])}")
+    if cm.empty:
+        st.caption("None in this tax year. Payments you categorise 'commission' on the Payments page are set "
+                   "against capital gains in the tax year they were paid.")
+    else:
+        show(cm.sort_values("date"))
+
     income_section("Dividends (gross)", "Dividends")
     income_section("Foreign tax withheld", "Foreign tax withheld")
     income_section("Interest received", "Interest received")
@@ -184,6 +201,9 @@ else:
             "- **Options:** opening and closing trades matched per contract (first in, first out); the net cash "
             "is the gain or loss on the day the position closes (your chosen treatment).\n"
             "- **Crypto staking:** zero-cost acquisitions taxed on disposal (your chosen treatment).\n"
+            "- **Commissions:** payments you categorise 'commission' on the Payments page are deducted from "
+            "capital gains in the tax year paid (your chosen treatment; HMRC allows costs that are incidental to "
+            "buying or selling a specific asset).\n"
             "- **Dividends** are gross; tax withheld abroad is shown separately. Each amount uses the GBP rate on "
             "its own date.")
 
