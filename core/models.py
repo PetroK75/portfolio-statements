@@ -126,6 +126,12 @@ class ParsedStatement:
     totals: Dict[str, float] = field(default_factory=dict)
     # FX rates the statement itself used: 1 unit of currency = rate base.
     fx_to_base: Dict[str, float] = field(default_factory=dict)
+    # holdings/cash aren't in the file: rebuild them from the account's full saved history
+    rebuild_from_history: bool = False
+    # tax treatment the file implies (e.g. 'ISA'); applied when the account is first created
+    wrapper: Optional[str] = None
+    files: List[str] = field(default_factory=list)     # source files (several when merged)
+    file_shas: List[str] = field(default_factory=list)  # their fingerprints, so each is known as imported
 
     @property
     def all_checks_ok(self) -> bool:

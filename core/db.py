@@ -440,7 +440,11 @@ def save_statement(engine: Engine, st: ParsedStatement, file_name: str, file_sha
         if conn.execute(select(imports.c.id).where(imports.c.file_sha256 == file_sha256)).first():
             raise DuplicateImport(file_name)
 
+        is_new = conn.execute(select(accounts.c.id).where(
+            and_(accounts.c.bank == st.bank, accounts.c.account_ref == st.account_ref))).first() is None
         account_id = get_or_create_account(conn, st.bank, st.account_ref, st.base_currency)
+        if is_new and getattr(st, "wrapper", None):      # e.g. an HL ISA: tax treatment from the file
+            conn.execute(insert(account_settings).values(account_id=account_id, wrapper=st.wrapper))
         totals = {
             "statement": st.totals,
             "fx_to_base": st.fx_to_base,
@@ -449,6 +453,9 @@ def save_statement(engine: Engine, st: ParsedStatement, file_name: str, file_sha
                 for c in st.checks
             ],
             "warnings": st.warnings,
+            "rebuild_from_history": bool(getattr(st, "rebuild_from_history", False)),
+            "files": getattr(st, "files", []),
+            "file_shas": getattr(st, "file_shas", []),
         }
         import_id = conn.execute(
             insert(imports).values(
@@ -492,6 +499,9 @@ def save_statement(engine: Engine, st: ParsedStatement, file_name: str, file_sha
         if new_tx:
             conn.execute(insert(transactions), new_tx)
 
+        if getattr(st, "rebuild_from_history", False):
+            _rebuild_account(conn, account_id)
+
         # your comments in the file become labels where you haven't set one in the app
         notes = _notes_plan(conn, account_id, fps)
         for fp, text in notes["add"]:
@@ -513,13 +523,44 @@ def save_statement(engine: Engine, st: ParsedStatement, file_name: str, file_sha
     }
 
 
+def _rebuild_account(conn, account_id: int) -> None:
+    """Holdings and cash rebuilt from the account's full saved history (for exports that
+    don't give them, e.g. HL). Written to the account's latest import."""
+    from core.models import Transaction
+    from core.parsers.hl import rebuild
+    rows = conn.execute(select(transactions).where(transactions.c.account_id == account_id)).mappings().all()
+    txs = [Transaction(r["trade_date"], r["tx_type"], r["currency"], r["amount"] or 0.0,
+                       instrument_key=r["instrument_key"], symbol=r["symbol"], quantity=r["quantity"],
+                       price=r["price"]) for r in rows]
+    latest = conn.execute(select(imports.c.id, imports.c.period_end).where(imports.c.account_id == account_id)
+                          .order_by(imports.c.period_end.desc(), imports.c.id.desc())).first()
+    if latest is None:
+        return
+    pos, cash, _ = rebuild(txs)
+    as_of = max((t.trade_date for t in txs), default=latest.period_end)
+    conn.execute(delete(positions).where(positions.c.account_id == account_id))
+    conn.execute(delete(cash_balances).where(cash_balances.c.account_id == account_id))
+    if pos:
+        conn.execute(insert(positions), [
+            dict(import_id=latest.id, account_id=account_id, as_of=as_of, instrument_key=p.instrument_key,
+                 symbol=p.symbol, isin=None, description=p.description, asset_class="", currency=p.currency,
+                 quantity=p.quantity, multiplier=1.0, cost_basis=p.cost_basis, close_price=p.close_price,
+                 market_value=p.market_value) for p in pos])
+    ccy = rows[0]["currency"] if rows else "GBP"
+    conn.execute(insert(cash_balances).values(import_id=latest.id, account_id=account_id, as_of=as_of,
+                                              currency=ccy, amount=cash))
+
+
 def delete_import(engine: Engine, import_id: int) -> None:
     """Undo an import: its positions/cash go (cascade); its transactions too."""
     with engine.begin() as conn:
+        acc = conn.execute(select(imports.c.account_id, imports.c.totals_json).where(imports.c.id == import_id)).first()
         conn.execute(delete(transactions).where(transactions.c.import_id == import_id))
         conn.execute(delete(positions).where(positions.c.import_id == import_id))
         conn.execute(delete(cash_balances).where(cash_balances.c.import_id == import_id))
         conn.execute(delete(imports).where(imports.c.id == import_id))
+        if acc and '"rebuild_from_history": true' in (acc.totals_json or ""):
+            _rebuild_account(conn, acc.account_id)
 
 
 # --------------------------------------------------------------------------- #

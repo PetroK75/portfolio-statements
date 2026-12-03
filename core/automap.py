@@ -79,6 +79,15 @@ def find_ticker(row: dict, lk: Lookups) -> tuple:
             return t, "ISIN search"
     if sym and ":" not in sym and " " not in sym and lk.check(sym, ccy):
         return sym, "bank symbol"
+    if key.startswith("HL:") and sym:
+        # HL gives only the security's name: search Yahoo by name (share class words dropped)
+        q = re.sub(r"\s+(Ordinary|Ord|ORD)\b.*$", "", sym).strip()
+        q = re.sub(r"\s+(GBP|USD|EUR)$", "", q).strip()
+        plain = re.sub(r"\b(ICAV|SICAV|PLC|plc|Plc|Inc|Ltd|Limited|Group|N\.?V\.?|S\.?A\.?)\b", " ", q)
+        for query in dict.fromkeys([" ".join(plain.split()), q]):
+            t = lk.search_isin(query, ccy)
+            if t:
+                return t, "name search"
     return None, "no Yahoo listing found in " + (ccy or "?")
 
 

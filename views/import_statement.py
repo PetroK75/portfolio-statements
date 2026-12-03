@@ -9,7 +9,7 @@ import re
 import pandas as pd
 import streamlit as st
 
-from core import db
+from core import batch, db
 from core.parsers import SUPPORTED, detect
 from core.state import engine
 from core.ui import EDIT_MONEY, table
@@ -17,7 +17,8 @@ from core.ui import EDIT_MONEY, table
 st.title("Import statement")
 st.caption("Statements are parsed by local code in this app. Nothing is sent to an external service.")
 
-up = st.file_uploader("Statement file (or your opening cost lots CSV)", type=["csv", "txt", "pdf", "xlsx", "xls"])
+ups = st.file_uploader("Statement files: pick one or many (and/or your opening cost lots CSV)",
+                       type=["csv", "txt", "pdf", "xlsx", "xls"], accept_multiple_files=True)
 
 def _is_lots_file(raw: bytes) -> bool:
     head = raw[:300].decode("utf-8-sig", errors="replace").lower()
@@ -39,7 +40,7 @@ def _suggest(lot_text: str, candidates: dict) -> str:
 STOP = {"FUND", "CORP", "PLC", "INC", "HOLDING", "HOLDINGS", "VALUE", "MARKET", "PURCHASE", "ORIGINAL",
         "REBASED", "APRIL", "QUANTITY", "LATER", "SOLD", "COST", "CURRENT", "BOND", "EQUITY", "CLASS", "SHARES"}
 
-if up is not None and _is_lots_file(up.getvalue()):
+def lots_section(up):
     # opening cost lots for holdings brought in from elsewhere (e.g. rebased 5 April 2017 values)
     st.subheader("Opening cost lots")
     df = pd.read_csv(io.BytesIO(up.getvalue()), comment="#")
@@ -53,7 +54,7 @@ if up is not None and _is_lots_file(up.getvalue()):
         cands.update({r.instrument_key: r.description for r in pos_all.drop_duplicates("instrument_key").itertuples()})
     if not cands:
         st.warning("Import the statement first, so the lots can be linked to securities.")
-        st.stop()
+        return
     rows = pd.DataFrame({
         "lot_date": pd.to_datetime(df["date"]).dt.date, "gbp_cost": df["gbp_cost"].astype(float),
         "basis": df["basis"].str.lower(), "description": df["instrument_description"],
@@ -73,103 +74,101 @@ if up is not None and _is_lots_file(up.getvalue()):
             existing = existing[~existing["description"].isin(set(ed["description"]))]
         db.replace_rows(engine(), db.opening_lots, pd.concat([existing, ed], ignore_index=True))
         st.success(f"Saved {len(ed)} opening lot(s). The Tax (UK) tab now uses them.")
-    st.stop()
 
-if up is None:
-    st.session_state.pop("parsed", None)
+
+
+lots = [u for u in (ups or []) if _is_lots_file(u.getvalue())]
+stmts = [u for u in (ups or []) if not _is_lots_file(u.getvalue())]
+for u in lots:
+    lots_section(u)
+
+if not stmts:
+    st.session_state.pop("batch", None)
 else:
-    raw = up.getvalue()
-    sha = hashlib.sha256(raw).hexdigest()
-    cached = st.session_state.get("parsed")
-    if not cached or cached["sha"] != sha:
-        parser = detect(raw, up.name)
-        if parser is None:
-            st.error(f"Couldn't recognise this file. Supported so far: {SUPPORTED}.")
-            st.stop()
-        try:
-            with st.spinner(f"Reading {parser.BANK} statement…"):
-                parsed = parser.parse(raw, up.name)
-        except Exception as e:  # show, don't crash; never echo file contents
-            st.error(f"Parser {parser.NAME} failed: {type(e).__name__}: {e}")
-            st.stop()
-        st.session_state["parsed"] = {"sha": sha, "name": up.name, "parser": parser.NAME, "st": parsed}
-        cached = st.session_state["parsed"]
+    key = tuple(sorted(hashlib.sha256(u.getvalue()).hexdigest() for u in stmts))
+    cached = st.session_state.get("batch")
+    if not cached or cached["key"] != key:
+        with st.spinner(f"Reading {len(stmts)} file(s)…"):
+            items, skipped = batch.analyse(engine(), [(u.name, u.getvalue()) for u in stmts])
+        st.session_state["batch"] = cached = {"key": key, "items": items, "skipped": skipped}
+    items, skipped = cached["items"], cached["skipped"]
 
-    ps = cached["st"]
-    st.subheader(f"{ps.bank} · {ps.account_ref} · {ps.period_start} → {ps.period_end}")
-    pv = db.preview_transactions(engine(), ps)
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Positions", len(ps.positions))
-    c2.metric("Cash currencies", len(ps.cash))
-    c3.metric("New transactions", pv["new"])
-    c4.metric("Duplicates (skipped)", pv["duplicates"])
-    if pv["duplicates"]:
-        st.info(f"{pv['duplicates']} of {pv['total']} transactions were already imported from an earlier "
-                "statement. They will be skipped, not saved twice.")
-    if pv.get("notes"):
-        msg = (f"{pv['notes']} transaction(s) carry your own comments. {pv['notes_to_labels']} will become labels "
-               "(shown on the Payments page for money in and out).")
-        if pv["notes_same"]:
-            msg += f" {pv['notes_same']} already match the label you have."
-        if pv["notes_differ"]:
-            msg += (f" {pv['notes_differ']} differ from a label you've set in the app — the app's label is kept "
-                    "(change it on the Payments page if the comment is better).")
-        st.info(msg)
+    for name, why in skipped:
+        (st.info if why.startswith(("already", "same file")) else st.error)(f"**{name}** — {why}")
+    if items:
+        st.markdown(f"#### {len(items)} statement(s) to import")
+        summary = pd.DataFrame([{
+            "file(s)": ", ".join(it["names"]) if len(it["names"]) <= 2 else f"{len(it['names'])} files ({it['st'].bank})",
+            "bank": it["st"].bank, "account": it["st"].account_ref,
+            "period": f"{it['st'].period_start} → {it['st'].period_end}",
+            "new": it["pv"]["new"], "duplicates": it["pv"]["duplicates"],
+            "checks": "ok" if it["st"].all_checks_ok else "MISMATCH",
+            "comments → labels": it["pv"].get("notes_to_labels", 0),
+            "overlaps": "; ".join(it["overlaps"]) or "–",
+        } for it in items])
+        table(summary, whole=("new", "duplicates", "comments → labels"))
+        st.caption("Duplicates (rows already saved, or in an earlier file of this batch) are skipped. Overlapping "
+                   "periods are fine: each transaction is matched on its content and saved once. Files of the same "
+                   "HL account are merged into one.")
 
-    st.markdown("#### Checks against statement totals")
-    checks = pd.DataFrame([{
-        "check": c.name, "statement": c.expected, "parsed": c.actual,
-        "difference": c.difference,
-        "status": c.status if c.blocking else f"{c.status} (info only)", "how": c.note,
-    } for c in ps.checks])
-    if checks.empty:
-        st.warning("This statement has no totals to check against.")
-    else:
-        table(checks)
-    for w in ps.warnings:
-        st.warning(w)
-
-    tab_p, tab_c, tab_t = st.tabs(["Positions", "Cash", "Transactions"])
-    with tab_p:
-        pdf = pd.DataFrame([p.__dict__ for p in ps.positions])
-        if not pdf.empty and pdf["quantity"].isna().all():
-            st.caption("This statement gives values, not quantities. Map Yahoo tickers to have values "
-                       "follow live prices; cost is derived from net cash invested.")
-        table(pdf, qty=("quantity", "multiplier"))
-    with tab_c:
-        table(pd.DataFrame([c.__dict__ for c in ps.cash]))
-    with tab_t:
-        table(pd.DataFrame([t.__dict__ for t in ps.transactions]), qty=("quantity",))
-
-    st.divider()
-    ok = ps.all_checks_ok
-    if not ok:
-        st.error("Some checks don't match the statement. Review before saving.")
-    force = st.checkbox("Save anyway despite mismatches", value=False) if not ok else True
-    if st.button("Confirm and save", type="primary", disabled=not force):
-        try:
-            res = db.save_statement(engine(), ps, cached["name"], cached["sha"], cached["parser"])
-        except db.DuplicateImport:
-            st.info("This exact file was already imported. Nothing changed.")
-        else:
-            st.success(
-                f"Saved: {res['positions']} positions, {res['cash']} cash balances, "
-                f"{res['transactions_new']} new transactions "
-                f"({res['transactions_skipped']} duplicates skipped)"
-                + (f", {res['labels_from_comments']} labels from your comments" if res.get("labels_from_comments") else "")
-                + "."
-            )
-            st.session_state.pop("parsed", None)
+        include = {}
+        for n, it in enumerate(items):
+            ps = it["st"]
+            with st.expander(f"{'✅' if ps.all_checks_ok else '⚠️'}  {ps.bank} · {ps.account_ref} · "
+                             f"{ps.period_start} → {ps.period_end}  ·  {', '.join(it['names'])[:80]}"):
+                checks = pd.DataFrame([{
+                    "check": c.name, "statement": c.expected, "parsed": c.actual, "difference": c.difference,
+                    "status": c.status if c.blocking else f"{c.status} (info only)", "how": c.note,
+                } for c in ps.checks])
+                if checks.empty:
+                    st.warning("This statement has no totals to check against.")
+                else:
+                    table(checks)
+                for w in ps.warnings:
+                    st.warning(w)
+                pv = it["pv"]
+                if pv.get("notes"):
+                    st.info(f"{pv['notes']} transaction(s) carry your comments: {pv['notes_to_labels']} become labels"
+                            + (f", {pv['notes_differ']} differ from labels you've set (yours kept)" if pv["notes_differ"] else "")
+                            + ".")
+                tab_p, tab_c, tab_t = st.tabs(["Positions", "Cash", "Transactions"])
+                with tab_p:
+                    table(pd.DataFrame([p.__dict__ for p in ps.positions]), qty=("quantity", "multiplier"))
+                with tab_c:
+                    table(pd.DataFrame([c.__dict__ for c in ps.cash]))
+                with tab_t:
+                    tdf = pd.DataFrame([t.__dict__ for t in ps.transactions])
+                    table(tdf.drop(columns=[c for c in ("external_id", "legacy_external_id") if c in tdf]), qty=("quantity",))
+                include[n] = True if ps.all_checks_ok else st.checkbox(
+                    "Import anyway despite mismatches", value=False, key=f"force_{n}_{cached['key'][0][:8]}")
+        go = [it for n, it in enumerate(items) if include.get(n)]
+        held = len(items) - len(go)
+        label = f"Import {len(go)} statement(s)" + (f" ({held} held back: checks don't match)" if held else "")
+        if st.button(label, type="primary", disabled=not go):
+            done, msgs = 0, []
+            for it in go:
+                ps = it["st"]
+                try:
+                    res = db.save_statement(engine(), ps, ", ".join(it["names"])[:250], it["sha"], it["parser"].NAME)
+                except db.DuplicateImport:
+                    msgs.append(f"{', '.join(it['names'])[:60]}: already imported, nothing changed")
+                    continue
+                done += 1
+                msgs.append(f"{ps.bank} {ps.account_ref} {ps.period_start} → {ps.period_end}: "
+                            f"{res['transactions_new']} new, {res['transactions_skipped']} duplicates skipped"
+                            + (f", {res['labels_from_comments']} labels from comments" if res.get("labels_from_comments") else ""))
+            st.session_state.pop("batch", None)
             st.cache_data.clear()
+            st.success(f"Imported {done} statement(s).\n\n" + "\n".join(f"- {m}" for m in msgs))
             # find Yahoo tickers for any new holdings so they're priced live straight away
             from core import automap, prices
             with st.spinner("Finding Yahoo tickers for new holdings…"):
                 results = automap.plan(db.current_positions(engine()), db.read_table(engine(), db.ticker_map),
                                        automap.default_lookups())
-                n = automap.apply(engine(), results, prices.names)
+                n_ok = automap.apply(engine(), results, prices.names)
             missing = [r for r in results if not r["ticker"]]
             if results:
-                st.info(f"Auto-mapped {n} of {len(results)} new holding(s) to Yahoo tickers."
+                st.info(f"Auto-mapped {n_ok} of {len(results)} new holding(s) to Yahoo tickers."
                         + (f" Not found: {', '.join(str(r['symbol']) for r in missing)} — set them on the Mapping page."
                            if missing else ""))
 
