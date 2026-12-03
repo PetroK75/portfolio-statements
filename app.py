@@ -1,7 +1,26 @@
+import hashlib
+import os
+import pathlib
+import sys
+
 import streamlit as st
 
-from core.auth import require_password
-from core.state import REPORTING_CURRENCIES
+# Streamlit Cloud pulls a new version of the code without restarting the process, and keeps
+# the old copies of already-imported modules: new pages then meet old shared code and crash.
+# When any of the app's own code has changed, drop those modules so everything loads fresh.
+_ROOT = pathlib.Path(__file__).parent
+_CODE = hashlib.sha256("".join(f"{p.relative_to(_ROOT)}:{p.stat().st_mtime_ns}:{p.stat().st_size}"
+                               for p in sorted(_ROOT.glob("core/**/*.py"))).encode()).hexdigest()
+if os.environ.get("PORTFOLIO_CODE_VERSION") != _CODE:
+    for _m in [m for m in sys.modules if m == "core" or m.startswith("core.")]:
+        del sys.modules[_m]
+    os.environ["PORTFOLIO_CODE_VERSION"] = _CODE
+if st.session_state.get("_code") != _CODE:          # objects made by the old code aren't reused
+    st.session_state.pop("batch", None)
+    st.session_state["_code"] = _CODE
+
+from core.auth import require_password  # noqa: E402
+from core.state import REPORTING_CURRENCIES  # noqa: E402
 
 st.set_page_config(page_title="Portfolio", page_icon="📈", layout="wide")
 require_password()
