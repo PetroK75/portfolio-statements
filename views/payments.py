@@ -7,7 +7,7 @@ import streamlit as st
 
 from core import db, prices
 from core.tax import to_gbp
-from core.payments import CATEGORIES, ILLIQUID, suggest_pairs, sync_private_funds, with_defaults
+from core.payments import CATEGORIES, ILLIQUID, mark_spot_fx, suggest_pairs, sync_private_funds, with_defaults
 from core.ui import table
 from core.state import engine
 
@@ -20,10 +20,21 @@ p_all = with_defaults(db.payments(eng))
 if p_all.empty:
     st.info("No payments yet. Import a statement first.")
     st.stop()
+# GBP rates (for spotting currency conversions and transfers that changed currency)
+ccys = tuple(sorted(set(p_all["currency"].dropna()) - {"GBP"}))
+start_d = (pd.to_datetime(p_all["trade_date"]).min() - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
+rates = prices.gbp_rates(ccys, start_d) if ccys else {}
+gbp_of = lambda a, c, d: to_gbp(a, c, d, rates)
+# currency conversions booked as a withdrawal + deposit on the same day (e.g. Saxo) -> spot FX
+p_all = mark_spot_fx(p_all, to_gbp=gbp_of)
 # payments to illiquid funds (private-equity feeders) become holdings on the Other holdings page
 ill = sync_private_funds(eng)
 cards = p_all[p_all["tx_type"] == "expense"]
 p = p_all[p_all["tx_type"] != "expense"]
+n_fx = int(((p["category"] == "spot FX") & p["auto"]).sum())
+if n_fx:
+    st.caption(f"{n_fx // 2} currency conversion(s) booked as a withdrawal and a deposit on the same day are "
+               "labelled **spot FX** automatically (change any on the list below if wrong).")
 
 unlabelled = p["label"].isna() | (p["label"].astype(str).str.strip() == "")
 c1, c2, c3, c4 = st.columns(4)
@@ -46,10 +57,7 @@ if ill:
             st.warning("Some payments couldn't be converted (no exchange rate) and are left out of the cost.")
 
 # ------------------------------------------------------------- own-transfer suggestions
-ccys = tuple(sorted(set(p["currency"].dropna()) - {"GBP"}))
-start_d = (pd.to_datetime(p["trade_date"]).min() - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
-rates = prices.gbp_rates(ccys, start_d) if ccys else {}
-pairs = suggest_pairs(p, to_gbp=lambda a, c, d: to_gbp(a, c, d, rates))
+pairs = suggest_pairs(p, to_gbp=gbp_of)
 if pairs:
     st.markdown("#### Looks like transfers between your own accounts")
     st.caption("Dates within 5 days. Same currency: amounts within 1%. Different currencies (converted on the "

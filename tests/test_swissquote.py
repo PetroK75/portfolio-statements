@@ -273,3 +273,21 @@ def test_only_comment_columns_become_labels():
     notes = [t.note for t in st.transactions if t.note]
     assert notes == ["paid the builder"]          # workings columns ignored, 'notes' column read
 
+
+
+def test_same_day_conversions_marked_spot_fx():
+    from core.payments import mark_spot_fx
+    rate = {"GBP": 1.0, "EUR": 0.85, "CHF": 0.90, "USD": 0.78}
+    to_gbp = lambda a, c, d: a * rate[c]
+    p = pd.DataFrame([
+        dict(account_id=1, trade_date="2024-02-02", tx_type="withdrawal", currency="CHF", amount=-40000.0, label=None, category=None),
+        dict(account_id=1, trade_date="2024-02-02", tx_type="deposit", currency="USD", amount=46100.0, label=None, category=None),
+        dict(account_id=1, trade_date="2024-03-01", tx_type="deposit", currency="EUR", amount=5000.0, label=None, category=None),   # real deposit
+        dict(account_id=2, trade_date="2024-02-02", tx_type="deposit", currency="EUR", amount=42300.0, label=None, category=None),  # other account
+        dict(account_id=1, trade_date="2024-04-01", tx_type="withdrawal", currency="EUR", amount=-1000.0, label="mine", category="gift"),
+        dict(account_id=1, trade_date="2024-04-01", tx_type="deposit", currency="USD", amount=1090.0, label=None, category=None),
+    ])
+    out = mark_spot_fx(p, to_gbp)
+    assert list(out["category"].iloc[:2]) == ["spot FX", "spot FX"] and out["label"].iloc[0] == "Spot FX CHF → USD"
+    assert out["category"].iloc[2:4].isna().all()                  # lone deposit / other account untouched
+    assert out["label"].iloc[4] == "mine" and pd.isna(out["category"].iloc[5])   # your label wins; no pair left

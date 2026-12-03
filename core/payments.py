@@ -8,6 +8,7 @@ import re
 import pandas as pd
 
 CATEGORIES = ["own transfer", "spot FX", "income", "spending", "illiquid investment", "commission", "tax", "gift", "other"]
+SPOT_FX = "spot FX"
 COMMISSION = "commission"       # set against capital gains on the Tax page, in the tax year paid
 ILLIQUID = "illiquid investment"
 # counterparties that are private-fund vehicles (capital calls / distributions): feeder funds and
@@ -50,6 +51,42 @@ def with_defaults(p: pd.DataFrame) -> pd.DataFrame:
         labels[i], cats[i] = lab, cat
         auto.append(used)
     out["label"], out["category"], out["auto"] = labels, cats, auto
+    return out
+
+
+def mark_spot_fx(p: pd.DataFrame, to_gbp: Optional[Callable] = None, tolerance: float = 0.02) -> pd.DataFrame:
+    """Currency conversions booked as a withdrawal in one currency and a deposit in another,
+    in the same account on the same day (how Saxo shows them), with amounts worth the same
+    in GBP within `tolerance` (2%). Both sides get the label 'Spot FX <from> → <to>' and the
+    category 'spot FX' unless you've labelled them yourself. Not saved; your labels win."""
+    if p.empty or to_gbp is None:
+        return p
+    out = p.copy()
+    if "auto" not in out:
+        out["auto"] = False
+    free = out[(out["tx_type"].isin(["deposit", "withdrawal"])) & out["label"].map(_blank) & out["category"].map(_blank)]
+    for (_, _), g in free.groupby(["account_id", "trade_date"]):
+        outs, ins = g[g["amount"] < 0], g[g["amount"] > 0]
+        if outs.empty or ins.empty:
+            continue
+        cands = []
+        for o in outs.itertuples():
+            for i in ins.itertuples():
+                if o.currency == i.currency:
+                    continue
+                d = pd.Timestamp(o.trade_date).date()
+                a, b = to_gbp(-o.amount, o.currency, d), to_gbp(i.amount, i.currency, d)
+                if a and b and abs(a - b) / max(a, 1e-9) <= tolerance:
+                    cands.append((abs(a - b) / a, o.Index, i.Index, o.currency, i.currency))
+        used = set()
+        for _, oi, ii, oc, ic in sorted(cands):
+            if oi in used or ii in used:
+                continue
+            used |= {oi, ii}
+            for ix in (oi, ii):
+                out.at[ix, "label"] = f"Spot FX {oc} → {ic}"
+                out.at[ix, "category"] = SPOT_FX
+                out.at[ix, "auto"] = True
     return out
 
 
