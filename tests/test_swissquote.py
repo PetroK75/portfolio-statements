@@ -263,3 +263,13 @@ def test_reimport_with_comments_and_newer_rows_keeps_labels(tmp_path):
     assert len(lab) == 1 and lab.iloc[0].trade_date == kept.trade_date and lab.iloc[0].amount == kept.amount
     assert (p2.label == "my note").sum() == 1
     assert db.preview_transactions(eng, swissquote.parse(again.encode()))["new"] == 0     # stable from now on
+
+
+def test_only_comment_columns_become_labels():
+    lines = SPEND.strip().splitlines()
+    hdr = lines[0] + ";Arising Tax Year;GBP Net Amount;My notes"
+    body = [l + ";2024/2025;123.45;" + ("paid the builder" if "7000009" in l else "") for l in lines[1:]]
+    st = swissquote.parse(("\n".join([hdr] + body) + "\n").encode())
+    notes = [t.note for t in st.transactions if t.note]
+    assert notes == ["paid the builder"]          # workings columns ignored, 'notes' column read
+

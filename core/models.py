@@ -66,7 +66,11 @@ class Transaction:
 
     def fingerprint(self, account_ref: str) -> str:
         """Deterministic id so re-importing an overlapping statement does not
-        duplicate transactions. Uses the bank's own id when there is one."""
+        duplicate transactions. Uses the bank's own id when there is one.
+        Rule for parsers: an external_id must come from the row's content (or the bank's own
+        id), never its position in the file — positions shift when a statement covers a
+        different period. Identical rows within one statement are told apart by
+        db.statement_fingerprints (occurrence count)."""
         if self.external_id:
             return hashlib.sha256(f"{account_ref}|id|{self.external_id}|{self.tx_type}".encode()).hexdigest()[:32]
         raw = "|".join(str(x) for x in (

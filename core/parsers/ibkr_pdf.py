@@ -334,12 +334,15 @@ def parse_lines(lines: List[str], file_name: str = "") -> ParsedStatement:
         sym = t["sym"].strip()
         if t["asset"] == "Forex":
             txs.append(Transaction(d, "fx", t["ccy"], proc, description=f"FX {sym}", quantity=qty,
-                                   price=_num(t.get("tp")), fees=comm, external_id=f"{d}:{sym}:{qty}:{n}"))
+                                   price=_num(t.get("tp")), fees=comm,
+                                   external_id=f"{d}:{sym}:{qty}:{t.get('tp')}:{proc}:{comm}",   # content, not position
+                                   legacy_external_id=f"{d}:{sym}:{qty}:{n}"))
             continue
         txs.append(Transaction(d, "buy" if qty > 0 else "sell", t["ccy"], proc + comm, instrument_key=key_for(sym),
                                symbol=name_of.get(sym, sym), description=f"{'Buy' if qty > 0 else 'Sell'} {abs(qty):g} {sym}",
                                quantity=qty, price=_num(t["tp"]), fees=comm, realized_pnl=_num(t.get("rpl")),
-                               external_id=f"{d}:{sym}:{qty}:{t['tp']}:{n}"))
+                               external_id=f"{d}:{sym}:{qty}:{t['tp']}:{proc}:{comm}",   # content, not position
+                               legacy_external_id=f"{d}:{sym}:{qty}:{t['tp']}:{n}"))
     for f in fees:
         txs.append(Transaction(date.fromisoformat(f["date"]), "fee", f["ccy"], f["amt"], description=f["desc"][:120]))
     for kind, items in (("dividend", divs), ("withholding_tax", wht), ("interest", interest)):

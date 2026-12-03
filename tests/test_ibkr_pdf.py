@@ -111,3 +111,13 @@ def test_two_column_page_is_split():
              w("Credit", 500, 30), w("Interest", 540, 30), w("12.00", 600, 30)]
     lines = ip.stream([words])
     assert lines == ["Dividends", "2024-09-15 50.00", "Interest", "2024-10-03 GBP Credit Interest 12.00"]
+
+
+def test_trade_ids_come_from_content_not_position(st):
+    """A trade's id must not change when the statement covers a different period
+    (other trades before it): it's built from date, symbol, quantity, price and amounts."""
+    buys = [t for t in st.transactions if t.tx_type == "buy"]
+    for t in buys:
+        assert t.legacy_external_id and t.external_id != t.legacy_external_id
+        assert t.external_id.startswith(f"{t.trade_date}:") and str(t.price) in t.external_id
+    assert len({t.external_id for t in buys}) == len(buys)

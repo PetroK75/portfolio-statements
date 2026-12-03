@@ -16,8 +16,8 @@ Quantity; Unit price; Costs; Accrued Interest; Net Amount; Balance; Currency.
   (merchant in 'Name').
 - Rows are identified by their content (order #, date and time, type, security, name,
   amounts, balance), not their position, so a longer re-export matches what's saved.
-- Columns you add yourself (e.g. a comment) become the transaction's label, unless the
-  same text is on every row.
+- A column you add headed 'Comment' or 'Note' (or Remark / Memo / Label) becomes the
+  transaction's label. Other added columns (e.g. your own workings) are ignored.
 - Bond events: 'Coupon' is interest; 'Redemption' comes as two rows (shares removed,
   cash paid) and is booked as one disposal.
 - Excel exports with the same columns are read too. Each account is identified by
@@ -143,17 +143,10 @@ def parse(raw: bytes, file_name: str = "") -> ParsedStatement:
         i = ix[col]
         return r[i].strip() if i < len(r) else ""
 
-    # columns you added (comments): any beyond Swissquote's own, unless one value fills every row
+    # your comments: added columns headed Comment / Note / Remark / Memo / Label (others are ignored)
+    import re as _re
     std = {ix[h] for h in HEADER}
-    body = [r for r in rows[1:] if any(c.strip() for c in r)]
-    width = max((len(r) for r in body), default=len(hdr))
-    note_cols = []
-    for i in range(width):
-        if i in std:
-            continue
-        vals = [r[i].strip() for r in body if i < len(r) and r[i].strip()]
-        if vals and not (len(vals) == len(body) and len(set(vals)) == 1):
-            note_cols.append(i)
+    note_cols = [i for i, h in enumerate(hdr) if i not in std and _re.search(r"comment|note|remark|memo|label", h, _re.I)]
 
     def note_of(r) -> Optional[str]:
         parts = [r[i].strip() for i in note_cols if i < len(r) and r[i].strip()]
