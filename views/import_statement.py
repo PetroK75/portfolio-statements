@@ -55,6 +55,16 @@ def lots_section(up):
         cands.update({r.instrument_key: r.symbol or r.instrument_key for r in t.dropna(subset=["instrument_key"]).itertuples()})
     if not pos_all.empty and not cands:
         cands.update({r.instrument_key: r.description for r in pos_all.drop_duplicates("instrument_key").itertuples()})
+    # a lots file can name the security exactly (instrument_key column, as the app's own CSV download does)
+    exact = df["instrument_key"] if "instrument_key" in df.columns else pd.Series([None] * len(df))
+    known_all = {}
+    for d_, col in ((pos_all, "description"), (tx_all, "symbol")):
+        if not d_.empty:
+            for r in d_.dropna(subset=["instrument_key"]).drop_duplicates("instrument_key").itertuples():
+                known_all.setdefault(r.instrument_key, getattr(r, col) or r.instrument_key)
+    for k in exact.dropna():
+        if k in known_all:
+            cands.setdefault(k, known_all[k])
     if not cands:
         st.warning("Import the statement first, so the lots can be linked to securities.")
         return
@@ -63,7 +73,8 @@ def lots_section(up):
         "basis": df["basis"].str.lower(), "description": df["instrument_description"],
         "quantity": pd.to_numeric(df.get("quantity"), errors="coerce"), "notes": df.get("notes"),
     })
-    rows["instrument_key"] = [_suggest(f"{d} {n}", cands) for d, n in zip(rows["description"], rows["notes"].fillna(""))]
+    rows["instrument_key"] = [k if isinstance(k, str) and k in cands else _suggest(f"{d} {n}", cands)
+                              for k, d, n in zip(exact, rows["description"], rows["notes"].fillna(""))]
     st.caption("Each lot is matched to a transferred-in security by name (and your notes). Check the matches, "
                "change any that are wrong, then save.")
     labels = {k: f"{v}" for k, v in cands.items()}

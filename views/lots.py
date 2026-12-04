@@ -46,13 +46,16 @@ cols = ["id", "instrument_key", "description", "lot_date", "quantity", "gbp_cost
 view = lots.reindex(columns=cols) if not lots.empty else pd.DataFrame(columns=cols)
 view["lot_date"] = pd.to_datetime(view["lot_date"]).dt.date
 view = view.sort_values("lot_date") if len(view) else view
+view["£ per unit"] = (pd.to_numeric(view["gbp_cost"], errors="coerce")
+                      / pd.to_numeric(view["quantity"], errors="coerce")).round(6)
 missing_links = view["instrument_key"].isna().sum() if len(view) else 0
 if missing_links:
     st.warning(f"{missing_links} lot(s) aren't linked to a security yet: pick it in the 'security' column.")
 
 ed = st.data_editor(
     view, num_rows="dynamic", hide_index=True, width="stretch", key="lots_page_ed",
-    column_order=["instrument_key", "description", "lot_date", "quantity", "gbp_cost", "basis", "notes"],
+    column_order=["instrument_key", "description", "lot_date", "quantity", "gbp_cost", "£ per unit", "basis", "notes"],
+    disabled=["£ per unit"],
     column_config={
         "instrument_key": st.column_config.SelectboxColumn("security", options=sorted(known, key=lambda k: known[k].upper()),
                                                            format_func=lambda k: str(known.get(k, k)), width="large"),
@@ -64,19 +67,22 @@ ed = st.data_editor(
                                                   default="purchased", help="inherited = probate value at the date of death",
                                                   required=True),
         "notes": st.column_config.TextColumn("notes"),
+        "£ per unit": st.column_config.NumberColumn("£ per unit", format="%.4f",
+                                                    help="Opening price: GBP cost ÷ quantity (updates when you save)"),
     })
 c1, c2 = st.columns([1, 1])
 if c1.button("Save", type="primary"):
-    e = ed.copy()
+    e = ed.drop(columns=["£ per unit"]).copy()
     e["description"] = [d if isinstance(d, str) and d.strip() else known.get(k, k) for d, k in zip(e["description"], e["instrument_key"])]
     db.replace_rows(eng, db.opening_lots, e)
     st.cache_data.clear()
     st.success(f"Saved {len(e)} lot(s).")
     st.rerun()
-out = ed.drop(columns=["id"]).rename(columns={"lot_date": "date", "instrument_description": "description"})
+out = ed.drop(columns=["id", "£ per unit"]).rename(columns={"lot_date": "date", "instrument_description": "description"})
 csv = io.StringIO()
 pd.DataFrame({"date": out["date"], "gbp_cost": out["gbp_cost"], "basis": out["basis"],
-              "instrument_description": out["description"], "quantity": out["quantity"], "notes": out["notes"]}
+              "instrument_description": out["description"], "quantity": out["quantity"], "notes": out["notes"],
+              "instrument_key": out["instrument_key"]}
              ).to_csv(csv, index=False)
 c2.download_button("⬇  Download as CSV", csv.getvalue(), file_name="opening_lots.csv", mime="text/csv",
                    help="Same format as the lots file you can upload on the Import page")
