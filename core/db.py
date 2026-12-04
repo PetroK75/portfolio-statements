@@ -242,6 +242,11 @@ def _add_missing_columns(engine: Engine) -> None:
                     conn.execute(text(f'alter table "{t.name}" add column "{c.name}" {typ}'))
 
 
+# bump when init_schema gains a migration (e.g. a column becoming optional), so a running app
+# opens a fresh engine and applies it without a reboot (see core/state.SCHEMA_VERSION)
+MIGRATIONS = 2
+
+
 def init_schema(engine: Engine) -> None:
     metadata.create_all(engine)
     _add_missing_columns(engine)

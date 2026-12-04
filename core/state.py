@@ -21,11 +21,11 @@ _DB_HINTS = [
 ]
 
 
-# The cached engine is keyed on the schema (tables and their columns). Streamlit Cloud reloads code
+# The cached engine is keyed on the schema (tables, columns, nullability) and the migrations version. Streamlit Cloud reloads code
 # without restarting the process, so a new table or column in an update must give a new key —
 # otherwise the old cached engine is reused and the change is never applied.
-SCHEMA_VERSION = ";".join(t.name + ":" + ",".join(c.name for c in t.columns)
-                           for t in sorted(db.metadata.sorted_tables, key=lambda t: t.name))
+SCHEMA_VERSION = ";".join(t.name + ":" + ",".join(c.name + ("?" if c.nullable else "!") for c in t.columns)
+                           for t in sorted(db.metadata.sorted_tables, key=lambda t: t.name)) + f";m{db.MIGRATIONS}"
 
 
 @st.cache_resource(show_spinner="Connecting to database…")
