@@ -21,8 +21,11 @@ ups = st.file_uploader("Statement files: pick one or many (and/or your opening c
                        type=["csv", "txt", "pdf", "xlsx", "xls"], accept_multiple_files=True)
 
 def _is_lots_file(raw: bytes) -> bool:
-    head = raw[:300].decode("utf-8-sig", errors="replace").lower()
-    return head.startswith("date,gbp_cost,basis")
+    first = raw[:600].decode("utf-8-sig", errors="replace").splitlines()[:1]
+    cols = {c.strip().lower() for c in (first[0].split(",") if first else [])}
+    # the app's lots format: date, basis, a description and a cost (in GBP or in the lot's currency)
+    return {"date", "basis", "instrument_description"} <= cols and bool(cols & {"gbp_cost", "cost_ccy"} or
+                                                                      any(c.startswith(("cost_", "probate_value_")) for c in cols))
 
 
 def _suggest(lot_text: str, candidates: dict) -> str:
@@ -68,8 +71,7 @@ def lots_section(up):
     if not cands:
         st.warning("Import the statement first, so the lots can be linked to securities.")
         return
-    from core.lots import fill_gbp, from_upload
-    from core.tax import gbp_rate
+    from core.lots import from_upload
     oc = from_upload(df)
     rows = pd.DataFrame({
         "lot_date": pd.to_datetime(df["date"]).dt.date,
@@ -78,16 +80,9 @@ def lots_section(up):
         "basis": df["basis"].str.lower(), "description": df["instrument_description"],
         "quantity": pd.to_numeric(df.get("quantity"), errors="coerce"), "notes": df.get("notes"),
     })
-    # a lot given only in its own currency gets its GBP cost at the lot date's rate
-    need = rows["gbp_cost"].isna() & rows["cost_ccy"].notna() if "cost_ccy" in rows else pd.Series(False, index=rows.index)
-    if need.any():
-        from core import prices
-        ccys = tuple(sorted({c for c in rows.loc[need, "currency"].dropna() if c != "GBP"}))
-        start = (pd.to_datetime(rows["lot_date"]).min() - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
-        rates = prices.gbp_rates(ccys, start) if ccys else {}
-        rows = fill_gbp(rows, lambda c, d: gbp_rate(c, d, rates))
-    if rows["gbp_cost"].isna().any():
-        st.error("Some lots have no GBP cost and no cost in another currency to convert from.")
+    # each lot needs a cost: a fixed GBP cost, or a cost in its own currency (converted on the Tax page)
+    if (rows["gbp_cost"].isna() & rows["cost_ccy"].isna()).any():
+        st.error("Some lots have neither a GBP cost nor a cost in their own currency.")
         return
     rows["instrument_key"] = [k if isinstance(k, str) and k in cands else _suggest(f"{d} {n}", cands)
                               for k, d, n in zip(exact, rows["description"], rows["notes"].fillna(""))]

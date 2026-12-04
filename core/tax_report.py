@@ -192,8 +192,17 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
                     rep.notes.append(f"Couldn't infer the quantity of opening lot '{r.description}'.")
                     continue
             label = f"opening lot ({ {'rebased': 'rebased ', 'inherited': 'inherited '}.get(r.basis, '')}{_d(r.lot_date):%d %b %Y})"
-            acq[r.instrument_key].append(Trade(_d(r.lot_date), float(q), float(r.gbp_cost), label,
-                                               ccy="GBP", amount_ccy=float(r.gbp_cost), fx=1.0))
+            from core.lots import gbp_used
+            gcost, how = gbp_used(r._asdict(), lambda c, d: gbp_rate(c, d, rates))
+            if gcost is None:
+                rep.notes.append(f"Opening lot '{r.description}' has no usable cost ({how}).")
+                continue
+            ccy_l = getattr(r, "currency", None) if isinstance(getattr(r, "currency", None), str) else None
+            fixed = how == "fixed GBP" or not ccy_l or ccy_l.upper() == "GBP"
+            amt_ccy = float(r.cost_ccy) if not fixed else gcost
+            acq[r.instrument_key].append(Trade(_d(r.lot_date), float(q), gcost, label,
+                                               ccy=(ccy_l.upper() if not fixed else "GBP"), amount_ccy=amt_ccy,
+                                               fx=(gcost / amt_ccy if amt_ccy else None)))
             rep.names.setdefault(r.instrument_key, r.description)
 
     for r in tko.itertuples():

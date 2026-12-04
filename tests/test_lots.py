@@ -32,3 +32,28 @@ def test_lot_currency_columns_saved(tmp_path):
                                                              cost_ccy=1000.0)]))
     r = db.read_table(eng, db.opening_lots).iloc[0]
     assert r.currency == "EUR" and r.cost_ccy == 1000 and r.gbp_cost == pytest.approx(862.9)
+
+
+def test_tax_converts_lot_currency_at_lot_date_unless_gbp_fixed():
+    from core.tax_report import build, year_buckets
+    rates = {"EUR": pd.Series([0.80, 0.86], index=pd.to_datetime(["2020-01-01", "2025-07-09"]))}
+    tx = pd.DataFrame([dict(account_id=1, trade_date="2025-09-01", tx_type="sell", instrument_key="GEN:EXAMPLE",
+                            quantity=-10.0, amount=1200.0, currency="EUR", symbol="Example", description="Sell 10")])
+    lots = pd.DataFrame([dict(instrument_key="GEN:EXAMPLE", description="Example", lot_date="2025-07-09", quantity=10.0,
+                              gbp_cost=None, basis="inherited", notes=None, currency="EUR", cost_ccy=1000.0)])
+    rep = build(tx, pd.DataFrame(), lots, pd.DataFrame(), rates)
+    assert year_buckets(rep, "2025/26")["Shares – gains"] == pytest.approx(1200 * 0.86 - 1000 * 0.86)
+    fixed = lots.assign(gbp_cost=800.0)              # a GBP cost you fixed wins
+    rep2 = build(tx, pd.DataFrame(), fixed, pd.DataFrame(), rates)
+    assert year_buckets(rep2, "2025/26")["Shares – gains"] == pytest.approx(1200 * 0.86 - 800)
+
+
+def test_lots_file_recognised_by_its_columns():
+    import importlib
+    src = open("views/import_statement.py").read()
+    ns = {}
+    exec(src[src.index("def _is_lots_file"):src.index("def _suggest")], ns)
+    f = ns["_is_lots_file"]
+    assert f(b"date,gbp_cost,basis,instrument_description,quantity,notes\n")
+    assert f(b"date,instrument_description,quantity,currency,cost_ccy,gbp_cost,basis,notes\n")
+    assert not f(b"Date;Order #;Transaction;Symbol\n")

@@ -50,3 +50,28 @@ def implied_rate(r) -> Optional[float]:
         return float(r["gbp_cost"]) / float(r["cost_ccy"]) if r["cost_ccy"] else None
     except (TypeError, ValueError, KeyError):
         return None
+
+
+def gbp_used(r, gbp_per_unit):
+    """(GBP cost used by the Tax page, how): the fixed GBP cost if given, else the cost in the
+    lot's currency at the lot date's rate. gbp_per_unit(ccy, date) -> GBP per unit."""
+    g = r.get("gbp_cost") if hasattr(r, "get") else getattr(r, "gbp_cost", None)
+    if g is not None and pd.notna(g):
+        return float(g), "fixed GBP"
+    ccy = (r.get("currency") if hasattr(r, "get") else getattr(r, "currency", None)) or ""
+    c = r.get("cost_ccy") if hasattr(r, "get") else getattr(r, "cost_ccy", None)
+    if c is None or pd.isna(c) or not ccy:
+        return None, "no cost"
+    if str(ccy).upper() == "GBP":
+        return float(c), "GBP"
+    d = r.get("lot_date") if hasattr(r, "get") else getattr(r, "lot_date")
+    rate = gbp_per_unit(str(ccy).upper(), pd.Timestamp(d).date())
+    if not rate:
+        return None, f"no {ccy} rate"
+    return round(float(c) * rate, 2), f"{ccy} at {rate:.5f}"
+
+
+def currencies(lots: pd.DataFrame) -> set:
+    if lots is None or lots.empty or "currency" not in lots:
+        return set()
+    return {str(c).upper() for c in lots["currency"].dropna() if str(c).strip()} - {"GBP"}

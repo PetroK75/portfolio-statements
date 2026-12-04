@@ -169,7 +169,7 @@ opening_lots = Table(
     Column("description", String(255)),                   # as given (e.g. previous broker's name)
     Column("lot_date", Date, nullable=False),              # acquisition date, or 2017-04-05 when rebased
     Column("quantity", Float),                             # blank = infer from later sales + current holding
-    Column("gbp_cost", Float, nullable=False),              # what the Tax page uses (GBP at the lot date)
+    Column("gbp_cost", Float),          # optional: a fixed GBP cost; blank = cost_ccy converted at the lot date
     Column("basis", String(20), nullable=False),           # "purchased" | "rebased" | "inherited"
     Column("notes", Text),
     Column("currency", String(3)),                         # the lot's own currency (e.g. EUR) ...
@@ -251,6 +251,7 @@ def init_schema(engine: Engine) -> None:
                 conn.execute(text(f'alter table public."{name}" enable row level security'))
             # migrations (idempotent)
             conn.execute(text('alter table public.positions alter column quantity drop not null'))
+            conn.execute(text('alter table public.opening_lots alter column gbp_cost drop not null'))
 
 
 # --------------------------------------------------------------------------- #

@@ -65,8 +65,11 @@ wrappers = db.account_wrappers(eng)
 # ------------------------------------------------------------------ compute
 rep, years = None, []
 if not (tx.empty and lots.empty):
-    ccys = tuple(sorted(set(tx.get("currency", pd.Series(dtype=str)).dropna()) - {"GBP"}))
+    from core.lots import currencies as lot_ccys
+    ccys = tuple(sorted((set(tx.get("currency", pd.Series(dtype=str)).dropna()) | lot_ccys(lots)) - {"GBP"}))
     first = pd.to_datetime(tx["trade_date"]).min() if not tx.empty else pd.Timestamp("2017-01-01")
+    if not lots.empty:
+        first = min(first, pd.to_datetime(lots["lot_date"]).min())
     rates = prices.gbp_rates(ccys, (first - pd.Timedelta(days=10)).strftime("%Y-%m-%d")) if ccys else {}
     pays = with_defaults(db.payments(eng))
     comm = pays[pays["category"] == COMMISSION] if not pays.empty else pays
@@ -225,4 +228,5 @@ with st.expander("⚙️  Accounts and opening lots"):
     st.markdown("##### Opening lots")
     st.caption("Costs of holdings brought in from elsewhere are kept on the **Opening lots** page.")
     if not lots.empty:
-        show(lots[["description", "lot_date", "quantity", "gbp_cost", "basis"]].sort_values("lot_date"))
+        show(lots.reindex(columns=["description", "lot_date", "quantity", "currency", "cost_ccy", "gbp_cost", "basis"])
+             .rename(columns={"cost_ccy": "cost (ccy)", "gbp_cost": "fixed GBP"}).sort_values("lot_date"))
