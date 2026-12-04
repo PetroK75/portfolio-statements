@@ -42,8 +42,12 @@ def with_defaults(p: pd.DataFrame) -> pd.DataFrame:
             name = desc.split(": ", 1)[1] if desc.startswith("Card: ") else desc
             if _blank(cat):
                 cat, used = "spending", True
-        elif ": " in desc and NO_NAME not in desc and getattr(r, "bank", None) == "SQ":
-            name = desc.split(": ", 1)[1].strip()
+        elif ": " in desc and NO_NAME not in desc and getattr(r, "bank", None) in ("SQ", "Generali"):
+            name = desc.split(": ", 1)[1].split(" — ")[0].strip()
+            if desc.startswith("Tax payment (F24)") and _blank(cat):
+                cat, used = "tax", True
+            if desc.startswith("Returned transfer"):
+                name = None              # paired with the transfer it reverses, below
         if name and ILLIQUID_NAMES.search(name) and _blank(cat):
             cat, used = ILLIQUID, True
         if name and _blank(lab):
@@ -51,6 +55,29 @@ def with_defaults(p: pd.DataFrame) -> pd.DataFrame:
         labels[i], cats[i] = lab, cat
         auto.append(used)
     out["label"], out["category"], out["auto"] = labels, cats, auto
+    # a returned (bounced) transfer and the transfer it reverses: same account and amount, within 15 days
+    ret = [i for i, d in enumerate(out["description"].astype(str)) if d.startswith("Returned transfer")]
+    used_ix = set()
+    for i in ret:
+        r = out.iloc[i]
+        if not _blank(r["label"]) and not r["auto"]:
+            continue
+        best = None
+        for j in range(len(out)):
+            o = out.iloc[j]
+            if j in used_ix or j == i or o["account_id"] != r["account_id"] or o["amount"] >= 0:
+                continue
+            gap = (pd.Timestamp(r["trade_date"]) - pd.Timestamp(o["trade_date"])).days
+            if 0 <= gap <= 15 and abs(abs(o["amount"]) - r["amount"]) < 0.01 and (_blank(o["label"]) or o["auto"]):
+                if best is None or gap < best[0]:
+                    best = (gap, j)
+        lab = "Returned transfer (bounced back)"
+        for k in ([best[1]] if best else []) + [i]:
+            out.iat[k, out.columns.get_loc("label")] = lab
+            out.iat[k, out.columns.get_loc("category")] = "other"
+            out.iat[k, out.columns.get_loc("auto")] = True
+        if best:
+            used_ix.add(best[1])
     return out
 
 
@@ -178,8 +205,10 @@ def suggest_pairs(p: pd.DataFrame, days: int = 5, tolerance: float = 0.01, fx_to
     payments without a label are considered."""
     if p.empty:
         return []
-    free = p[(p["label"].isna() | (p["label"].astype(str).str.strip() == ""))
-             & (p["tx_type"] != "expense" if "tx_type" in p else True)]
+    blank = p["label"].isna() | (p["label"].astype(str).str.strip() == "")
+    if "auto" in p:      # a name the statement gave (not yet confirmed by you) can still be an own transfer
+        blank = blank | (p["auto"].astype(bool) & (p["category"].isna() | (p["category"].astype(str) == "")))
+    free = p[blank & (p["tx_type"] != "expense" if "tx_type" in p else True)]
     outs = free[free["amount"] < 0]
     ins = free[free["amount"] > 0]
     cands = []

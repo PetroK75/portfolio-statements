@@ -60,7 +60,8 @@ ed = st.data_editor(
         "lot_date": st.column_config.DateColumn("date", required=True, format="DD/MM/YYYY"),
         "quantity": st.column_config.NumberColumn("quantity", help="Blank = inferred", format="%.6g"),
         "gbp_cost": st.column_config.NumberColumn("GBP cost", format="accounting", required=True),
-        "basis": st.column_config.SelectboxColumn("basis", options=["purchased", "rebased"], default="purchased",
+        "basis": st.column_config.SelectboxColumn("basis", options=["purchased", "rebased", "inherited"],
+                                                  default="purchased", help="inherited = probate value at the date of death",
                                                   required=True),
         "notes": st.column_config.TextColumn("notes"),
     })

@@ -191,7 +191,7 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
                 if q <= 0:
                     rep.notes.append(f"Couldn't infer the quantity of opening lot '{r.description}'.")
                     continue
-            label = f"opening lot ({'rebased ' if r.basis == 'rebased' else ''}{_d(r.lot_date):%d %b %Y})"
+            label = f"opening lot ({ {'rebased': 'rebased ', 'inherited': 'inherited '}.get(r.basis, '')}{_d(r.lot_date):%d %b %Y})"
             acq[r.instrument_key].append(Trade(_d(r.lot_date), float(q), float(r.gbp_cost), label,
                                                ccy="GBP", amount_ccy=float(r.gbp_cost), fx=1.0))
             rep.names.setdefault(r.instrument_key, r.description)
