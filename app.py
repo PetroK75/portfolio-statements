@@ -34,14 +34,18 @@ with st.sidebar:
         st.session_state.clear()
         st.rerun()
 
-pg = st.navigation([
-    st.Page("views/dashboard.py", title="Dashboard", icon="📊", default=True),
-    st.Page("views/import_statement.py", title="Import statement", icon="📥"),
-    st.Page("views/mapping.py", title="Mapping & overrides", icon="🔗"),
-    st.Page("views/manual.py", title="Other holdings", icon="🏠"),
-    st.Page("views/payments.py", title="Payments", icon="💸"),
-    st.Page("views/tax.py", title="Tax (UK)", icon="🧾"),
-    st.Page("views/lots.py", title="Opening lots", icon="📜"),
-    st.Page("views/accounts.py", title="Accounts", icon="🏦"),
-])
+pg = st.navigation({
+    "Portfolio": [
+        st.Page("views/dashboard.py", title="Dashboard", icon="📊", default=True),
+        st.Page("views/manual.py", title="Other holdings", icon="🏠"),
+        st.Page("views/payments.py", title="Payments", icon="💸"),
+        st.Page("views/tax.py", title="Tax (UK)", icon="🧾"),
+    ],
+    "Data & settings": [
+        st.Page("views/import_statement.py", title="Import statement", icon="📥"),
+        st.Page("views/accounts.py", title="Accounts", icon="🏦"),
+        st.Page("views/mapping.py", title="Mapping & overrides", icon="🔗"),
+        st.Page("views/lots.py", title="Opening lots", icon="📜"),
+    ],
+})
 pg.run()
