@@ -169,9 +169,11 @@ opening_lots = Table(
     Column("description", String(255)),                   # as given (e.g. previous broker's name)
     Column("lot_date", Date, nullable=False),              # acquisition date, or 2017-04-05 when rebased
     Column("quantity", Float),                             # blank = infer from later sales + current holding
-    Column("gbp_cost", Float, nullable=False),
-    Column("basis", String(20), nullable=False),           # "purchased" | "rebased"
+    Column("gbp_cost", Float, nullable=False),              # what the Tax page uses (GBP at the lot date)
+    Column("basis", String(20), nullable=False),           # "purchased" | "rebased" | "inherited"
     Column("notes", Text),
+    Column("currency", String(3)),                         # the lot's own currency (e.g. EUR) ...
+    Column("cost_ccy", Float),                             # ... and its cost in it, kept alongside the GBP cost
 )
 
 account_settings = Table(

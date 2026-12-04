@@ -68,11 +68,27 @@ def lots_section(up):
     if not cands:
         st.warning("Import the statement first, so the lots can be linked to securities.")
         return
+    from core.lots import fill_gbp, from_upload
+    from core.tax import gbp_rate
+    oc = from_upload(df)
     rows = pd.DataFrame({
-        "lot_date": pd.to_datetime(df["date"]).dt.date, "gbp_cost": df["gbp_cost"].astype(float),
+        "lot_date": pd.to_datetime(df["date"]).dt.date,
+        "gbp_cost": pd.to_numeric(df["gbp_cost"], errors="coerce") if "gbp_cost" in df.columns else None,
+        "currency": oc["currency"], "cost_ccy": oc["cost_ccy"],
         "basis": df["basis"].str.lower(), "description": df["instrument_description"],
         "quantity": pd.to_numeric(df.get("quantity"), errors="coerce"), "notes": df.get("notes"),
     })
+    # a lot given only in its own currency gets its GBP cost at the lot date's rate
+    need = rows["gbp_cost"].isna() & rows["cost_ccy"].notna() if "cost_ccy" in rows else pd.Series(False, index=rows.index)
+    if need.any():
+        from core import prices
+        ccys = tuple(sorted({c for c in rows.loc[need, "currency"].dropna() if c != "GBP"}))
+        start = (pd.to_datetime(rows["lot_date"]).min() - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
+        rates = prices.gbp_rates(ccys, start) if ccys else {}
+        rows = fill_gbp(rows, lambda c, d: gbp_rate(c, d, rates))
+    if rows["gbp_cost"].isna().any():
+        st.error("Some lots have no GBP cost and no cost in another currency to convert from.")
+        return
     rows["instrument_key"] = [k if isinstance(k, str) and k in cands else _suggest(f"{d} {n}", cands)
                               for k, d, n in zip(exact, rows["description"], rows["notes"].fillna(""))]
     st.caption("Each lot is matched to a transferred-in security by name (and your notes). Check the matches, "
@@ -81,7 +97,7 @@ def lots_section(up):
     ed = st.data_editor(rows, hide_index=True, width="stretch", key="lots_import",
                         column_config={"instrument_key": st.column_config.SelectboxColumn(
                             "security", options=list(labels), format_func=lambda k: str(labels.get(k, k)))},
-                        disabled=["lot_date", "gbp_cost", "basis", "description"])
+                        disabled=["lot_date", "gbp_cost", "currency", "cost_ccy", "basis", "description"])
     if st.button("Save opening lots", type="primary"):
         existing = db.read_table(engine(), db.opening_lots)
         if not existing.empty:   # a re-imported file replaces lots with the same description
