@@ -129,7 +129,30 @@ if not vc.empty:
 by_bank = (pd.concat(parts).assign(account=lambda d: d["account"].fillna(""))
            .groupby(["bank", "account"], as_index=False).sum().sort_values("value", ascending=False))
 by_bank["share"] = by_bank["value"] / total if total else 0
-table(by_bank.rename(columns={"day_change": "today"}), whole=("value", "today"), pct=("share",), pl=("today",))
+# how up to date each account is: end date of the latest statement imported, and the last transaction in it
+hist = db.list_imports(eng)
+last_stmt = (pd.to_datetime(hist["period_end"]).groupby(hist["account_name"]).max().dt.date.to_dict()
+             if not hist.empty else {})
+_tx_all = db.all_transactions(eng)
+last_tx = (pd.to_datetime(_tx_all["trade_date"]).groupby(_tx_all["account_name"]).max().dt.date.to_dict()
+           if not _tx_all.empty else {})
+if not vc.empty:      # other holdings: the latest valuation date you entered, per account
+    oth = vc[vc["bank"] == "Other"]
+    for a_, g in oth.groupby("account"):
+        d_ = pd.to_datetime(g["as_of"], errors="coerce").max()
+        if pd.notna(d_):
+            last_stmt[a_] = d_.date()
+by_bank["latest statement"] = by_bank["account"].map(last_stmt)
+by_bank["last transaction"] = by_bank["account"].map(last_tx)
+today_d = pd.Timestamp.today().normalize()
+by_bank["days since"] = by_bank["latest statement"].map(
+    lambda d: (today_d - pd.Timestamp(d)).days if isinstance(d, type(today_d.date())) else None)
+table(by_bank.rename(columns={"day_change": "today"}), whole=("value", "today", "days since"), pct=("share",),
+      pl=("today",),
+      column_config={"latest statement": st.column_config.DateColumn(format="DD MMM YYYY"),
+                     "last transaction": st.column_config.DateColumn(format="DD MMM YYYY")})
+st.caption("Latest statement = end date of the newest statement imported for the account (for other holdings, the "
+           "latest valuation date). Cash and anything after that date only appear once a newer statement is imported.")
 
 if not vp.empty:
     live = vp[vp.price_source == "live"].dropna(subset=["day_pct"])

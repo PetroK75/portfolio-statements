@@ -214,7 +214,7 @@ else:
         show(pools.sort_values("security") if not pools.empty else pools)
 
 # ------------------------------------------------------------------ settings
-with st.expander("⚙️  Settings: accounts and opening lots"):
+with st.expander("⚙️  Accounts and opening lots"):
     st.markdown("##### Accounts")
     st.caption("ISA, SIPP and other exempt accounts are left out of the tax figures. Set each account's "
                "treatment (and its name) on the **Accounts** page.")
@@ -223,24 +223,6 @@ with st.expander("⚙️  Settings: accounts and opening lots"):
                                                                    "wrapper": "treatment"}))
 
     st.markdown("##### Opening lots")
-    st.caption("Holdings brought in from elsewhere (e.g. rebased 5 April 2017 values). Easiest: upload your lots "
-               "CSV on the Import page; you can edit them here.")
-    known = {}
-    for df_, name_col in ((pos, "description"), (tx, "symbol")):
-        if not df_.empty:
-            for r in df_.dropna(subset=["instrument_key"]).drop_duplicates("instrument_key").itertuples():
-                known.setdefault(r.instrument_key, getattr(r, name_col) or r.instrument_key)
-    lots_view = lots if not lots.empty else pd.DataFrame(columns=[c.name for c in db.opening_lots.columns])
-    lots_ed = st.data_editor(
-        lots_view, num_rows="dynamic", hide_index=True, width="stretch", key="lots_ed", disabled=["id"],
-        column_config={
-            "id": None,
-            "instrument_key": st.column_config.SelectboxColumn("security", options=sorted(known),
-                                                               format_func=lambda k: str(known.get(k, k))),
-            "basis": st.column_config.SelectboxColumn(options=["rebased", "purchased"], required=True),
-            "lot_date": st.column_config.DateColumn("date", required=True),
-            "gbp_cost": st.column_config.NumberColumn("GBP cost", format="accounting", required=True),
-        })
-    if st.button("Save opening lots"):
-        db.replace_rows(eng, db.opening_lots, lots_ed)
-        st.success("Saved.")
+    st.caption("Costs of holdings brought in from elsewhere are kept on the **Opening lots** page.")
+    if not lots.empty:
+        show(lots[["description", "lot_date", "quantity", "gbp_cost", "basis"]].sort_values("lot_date"))
