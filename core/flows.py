@@ -31,7 +31,7 @@ def read(raw: bytes) -> pd.DataFrame:
 def _key(d: pd.DataFrame) -> pd.Series:
     return (pd.to_datetime(d["flow_date"]).dt.date.astype(str) + "|"
             + d["holding"].astype(str).str.upper().str.split().str.join(" ") + "|" + d["kind"].astype(str).str.lower()
-            + "|" + d["currency"].astype(str).str.upper() + "|" + pd.to_numeric(d["amount"]).round(2).astype(str))
+            + "|" + d["currency"].astype(str).str.upper() + "|" + pd.to_numeric(d["amount"]).map(lambda x: f"{x:.2f}"))
 
 
 def plan(engine, new: pd.DataFrame):
