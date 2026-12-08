@@ -76,3 +76,17 @@ def test_manual_entries_build_illiquid_holdings_and_close_on_exit(tmp_path):
     assert bool(m.loc["Example Fund I", "active"]) and m.loc["Example Fund I", "value"] == pytest.approx(1300)
     assert m.loc["Example Loan", "cost_basis"] == pytest.approx(0) and not bool(m.loc["Example Loan", "active"])
     assert m.loc["Example Loan", "holder"] == "Loans"
+
+
+def test_entries_file_recognised_and_added_once(tmp_path):
+    from core import flows
+    raw = (b"date,holding,account,type,currency,amount,quantity,notes,tax\n"
+           b"2022-01-01,Example Fund I,Private funds,paid in,USD,1000,,,\n"
+           b"2023-01-01,Example EIS Co,Private funds,paid in,GBP,500,100,,EIS\n")
+    assert flows.is_entries_file(raw) and not flows.is_entries_file(b"date,gbp_cost,basis,instrument_description\n")
+    eng = db.make_engine(f"sqlite:///{tmp_path/'t.db'}")
+    add, bad = flows.plan(eng, flows.read(raw))
+    assert len(add) == 2 and bad.empty and flows.add(eng, add) == 2
+    assert flows.plan(eng, flows.read(raw))[0].empty
+    m = db.read_table(eng, db.manual_items).set_index("label")
+    assert m.loc["Example EIS Co", "tax_scheme"] == "EIS"

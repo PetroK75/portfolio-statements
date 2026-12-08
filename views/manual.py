@@ -151,26 +151,14 @@ with c2.popover("⬆  Upload entries (CSV)"):
                "Rows already saved (same date, holding, type, currency and amount) aren't added twice.")
     upf = st.file_uploader("Entries CSV", type=["csv"], key="flows_upload", label_visibility="collapsed")
     if upf is not None:
-        u = pd.read_csv(upf)
-        u.columns = [c.strip().lower() for c in u.columns]
-        new = pd.DataFrame({"flow_date": pd.to_datetime(u["date"], dayfirst=False).dt.date, "holding": u["holding"],
-                            "holder": u.get("account"), "kind": u["type"].str.lower().str.strip(),
-                            "currency": u["currency"].str.upper(), "amount": pd.to_numeric(u["amount"]).abs(),
-                            "quantity": pd.to_numeric(u.get("quantity"), errors="coerce"), "notes": u.get("notes"),
-                            "tax_scheme": u.get("tax")})
-        bad = ~new["kind"].isin(FLOW_KINDS)
-        if bad.any():
-            st.error(f"{int(bad.sum())} row(s) have a type other than {', '.join(FLOW_KINDS)}.")
-        else:
-            key = lambda d: d["flow_date"].astype(str) + "|" + d["holding"].astype(str).str.upper().str.split().str.join(" ") \
-                + "|" + d["kind"] + "|" + d["currency"] + "|" + d["amount"].round(2).astype(str)
-            have = set(key(flows)) if not flows.empty else set()
-            add = new[~key(new).isin(have)]
-            st.write(f"{len(new)} row(s) in the file, {len(add)} new.")
-            st.dataframe(add, hide_index=True, width="stretch")
-            if len(add) and st.button(f"Add {len(add)} entr{'y' if len(add) == 1 else 'ies'}", type="primary"):
-                db.replace_rows(eng, db.manual_flows, pd.concat([flows, add], ignore_index=True))
-                sync_private_funds(eng)
-                st.cache_data.clear()
-                st.success("Added; holdings updated.")
-                st.rerun()
+        from core import flows as manual_entries
+        add, bad = manual_entries.plan(eng, manual_entries.read(upf.getvalue()))
+        if len(bad):
+            st.error(f"{len(bad)} row(s) have a type other than {', '.join(FLOW_KINDS)} and are left out.")
+        st.write(f"{len(add)} new row(s).")
+        st.dataframe(add, hide_index=True, width="stretch")
+        if len(add) and st.button(f"Add {len(add)} entr{'y' if len(add) == 1 else 'ies'}", type="primary"):
+            manual_entries.add(eng, add)
+            st.cache_data.clear()
+            st.success("Added; holdings updated.")
+            st.rerun()

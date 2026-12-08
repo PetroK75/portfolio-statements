@@ -17,7 +17,8 @@ from core.ui import EDIT_MONEY, table
 st.title("Import statement")
 st.caption("Statements are parsed by local code in this app. Nothing is sent to an external service.")
 
-ups = st.file_uploader("Statement files: pick one or many (and/or your opening cost lots CSV)",
+ups = st.file_uploader("Statement files: pick one or many (plus, if you have them, your opening lots CSV and "
+                       "manual entries CSV)",
                        type=["csv", "txt", "pdf", "xlsx", "xls"], accept_multiple_files=True)
 
 def _is_lots_file(raw: bytes) -> bool:
@@ -102,8 +103,25 @@ def lots_section(up):
 
 
 
-lots = [u for u in (ups or []) if _is_lots_file(u.getvalue())]
-stmts = [u for u in (ups or []) if not _is_lots_file(u.getvalue())]
+from core import flows as manual_entries  # noqa: E402
+entries = [u for u in (ups or []) if manual_entries.is_entries_file(u.getvalue())]
+lots = [u for u in (ups or []) if _is_lots_file(u.getvalue()) and u not in entries]
+stmts = [u for u in (ups or []) if u not in lots and u not in entries]
+for u in entries:
+    st.subheader(f"Manual entries for illiquid holdings · {u.name}")
+    new = manual_entries.read(u.getvalue())
+    add, bad = manual_entries.plan(engine(), new)
+    if len(bad):
+        st.error(f"{len(bad)} row(s) have a type other than paid in / received / exit and are left out.")
+    st.caption(f"{len(new)} row(s) in the file, {len(add)} new (rows already saved are skipped). They're added to "
+               "Manual entries on the Other holdings page, where you can edit them.")
+    if len(add):
+        table(add, plain=("quantity",))
+        if st.button(f"Add {len(add)} manual entr{'y' if len(add) == 1 else 'ies'}", type="primary", key=f"add_{u.name}"):
+            n = manual_entries.add(engine(), add)
+            st.cache_data.clear()
+            st.success(f"Added {n}; holdings on the Other holdings page updated.")
+            st.rerun()
 for u in lots:
     lots_section(u)
 
