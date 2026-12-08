@@ -48,6 +48,13 @@ def with_defaults(p: pd.DataFrame) -> pd.DataFrame:
                 cat, used = "tax", True
             if desc.startswith("Returned transfer"):
                 name = None              # paired with the transfer it reverses, below
+        if getattr(r, "bank", None) == "SQ" and re.match(r"^(Reversal \()?Paying Services", desc):
+            # Swissquote's 'Paying Services' is its flat-fee trading package: a dealing cost (commission)
+            if _blank(lab):
+                lab, used = "Swissquote flat-fee trading", True
+            if _blank(cat):
+                cat, used = COMMISSION, True
+            name = None
         if name and ILLIQUID_NAMES.search(name) and _blank(cat):
             cat, used = ILLIQUID, True
         if name and _blank(lab):

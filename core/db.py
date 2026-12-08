@@ -21,6 +21,7 @@ manual_items    "Other" cash and illiquid holdings with manual valuations
 from __future__ import annotations
 
 import hashlib
+import re
 import json
 from datetime import datetime, timezone
 from typing import List, Optional
@@ -819,7 +820,8 @@ def sync_illiquid(engine: Engine, items: List[dict]) -> int:
             exited = bool(it.get("exited"))
             if keep is None:
                 conn.execute(insert(manual_items).values(
-                    kind="illiquid", label=it["label"], holder=it.get("holder") or "Private funds",
+                    kind="illiquid", label=it["label"],
+                    holder=it.get("holder") or ("Loans" if re.search(r"\bloans?\b", it["label"], re.I) else "Private funds"),
                     currency=it["currency"], value=0.0 if exited else cost, cost_basis=cost,
                     valued_on=it.get("last_date"), active=not exited, notes=SYNC_NOTE,
                     tax_scheme=it.get("tax_scheme") or None))

@@ -291,3 +291,18 @@ def test_same_day_conversions_marked_spot_fx():
     assert list(out["category"].iloc[:2]) == ["spot FX", "spot FX"] and out["label"].iloc[0] == "Spot FX CHF → USD"
     assert out["category"].iloc[2:4].isna().all()                  # lone deposit / other account untouched
     assert out["label"].iloc[4] == "mine" and pd.isna(out["category"].iloc[5])   # your label wins; no pair left
+
+
+def test_paying_services_is_commission_and_loans_go_to_loans(tmp_path):
+    from core.payments import sync_private_funds, with_defaults
+    eng = db.make_engine(f"sqlite:///{tmp_path/'t.db'}")
+    st = swissquote.parse(RAW)                      # the fixture has one 'Paying Services' debit
+    db.save_statement(eng, st, "a.csv", "a" * 64, swissquote.NAME)
+    p = with_defaults(db.payments(eng))
+    ps = p[p.description.str.startswith("Paying Services")].iloc[0]
+    assert ps.category == "commission" and ps.label == "Swissquote flat-fee trading"
+    other = p[~p.description.str.startswith("Paying Services")].iloc[0]
+    db.save_label(eng, int(other.account_id), other.fingerprint, "EXAMPLE CO LOAN", "illiquid investment")
+    sync_private_funds(eng)
+    m = db.read_table(eng, db.manual_items).set_index("label")
+    assert m.loc["EXAMPLE CO LOAN", "holder"] == "Loans"
