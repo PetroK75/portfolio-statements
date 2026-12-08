@@ -155,11 +155,29 @@ def illiquid_holdings(p: pd.DataFrame, currency_of: Optional[dict] = None,
             else:
                 cost -= v
                 converted += 1
+        holder = next((h for h in g["holder"] if isinstance(h, str) and h.strip()), None) if "holder" in g else None
+        exited = bool((g["flow_kind"] == "exit").any()) if "flow_kind" in g else False
         out.append({"key": k, "label": " ".join(str(g["label"].iloc[0]).split()), "currency": ccy, "cost": cost,
+                    "holder": holder, "exited": exited,
                     "last_date": pd.Timestamp(g["trade_date"].iloc[-1]).date(), "payments": len(g),
                     "converted": converted, "not_converted": missing,
                     "payment_currencies": ", ".join(sorted(g["currency"].unique()))})
     return out
+
+
+FLOW_KINDS = ["paid in", "received", "exit"]
+
+
+def flows_as_payments(f: pd.DataFrame) -> pd.DataFrame:
+    """Manual entries for illiquid holdings, in the shape of illiquid-investment payments:
+    paid in = money out (negative), received / exit = money back (positive)."""
+    if f is None or f.empty:
+        return pd.DataFrame()
+    sign = f["kind"].map(lambda k: -1.0 if str(k).lower() == "paid in" else 1.0)
+    return pd.DataFrame({"trade_date": pd.to_datetime(f["flow_date"]).dt.date, "currency": f["currency"].str.upper(),
+                         "amount": sign * pd.to_numeric(f["amount"], errors="coerce").abs(), "label": f["holding"],
+                         "category": ILLIQUID, "tx_type": "manual", "description": f.get("notes"),
+                         "holder": f.get("holder"), "flow_kind": f["kind"].str.lower(), "auto": False})
 
 
 def sync_private_funds(engine) -> list:
@@ -168,6 +186,9 @@ def sync_private_funds(engine) -> list:
     from core import db, prices
     from core.tax import gbp_rate
     p = with_defaults(db.payments(engine))
+    flows = flows_as_payments(db.read_table(engine, db.manual_flows))
+    if not flows.empty:
+        p = pd.concat([p, flows], ignore_index=True) if not p.empty else flows
     x = p[p["category"] == ILLIQUID] if not p.empty else p
     if x.empty:
         return []

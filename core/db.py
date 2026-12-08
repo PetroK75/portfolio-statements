@@ -162,6 +162,19 @@ manual_items = Table(
     Column("active", Boolean, default=True, nullable=False),
 )
 
+manual_flows = Table(
+    "manual_flows", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("holding", String(255), nullable=False),        # the illiquid holding (e.g. a fund), by name
+    Column("holder", String(100)),                         # its account / bucket on Other holdings
+    Column("flow_date", Date, nullable=False),
+    Column("kind", String(20), nullable=False),            # "paid in" | "received" | "exit"
+    Column("currency", String(3), nullable=False),
+    Column("amount", Float, nullable=False),               # positive; the kind gives the direction
+    Column("quantity", Float),                             # e.g. shares bought (optional)
+    Column("notes", Text),
+)
+
 opening_lots = Table(
     "opening_lots", metadata,
     Column("id", Integer, primary_key=True, autoincrement=True),
@@ -801,12 +814,18 @@ def sync_illiquid(engine: Engine, items: List[dict]) -> int:
                 if r is not keep and (r["notes"] or "").startswith("Cost = paid in"):
                     conn.execute(delete(manual_items).where(manual_items.c.id == r["id"]))
                     n += 1
+            exited = bool(it.get("exited"))
             if keep is None:
                 conn.execute(insert(manual_items).values(
-                    kind="illiquid", label=it["label"], holder="Private funds", currency=it["currency"],
-                    value=cost, cost_basis=cost, valued_on=it.get("last_date"), active=True, notes=SYNC_NOTE))
+                    kind="illiquid", label=it["label"], holder=it.get("holder") or "Private funds",
+                    currency=it["currency"], value=0.0 if exited else cost, cost_basis=cost,
+                    valued_on=it.get("last_date"), active=not exited, notes=SYNC_NOTE))
                 n += 1
                 continue
+            if exited and (keep["active"] or (keep["value"] or 0) != 0):     # sold / exited: no value left
+                conn.execute(update(manual_items).where(manual_items.c.id == keep["id"]).values(
+                    active=False, value=0.0, valued_on=it.get("last_date")))
+                n += 1
             vals = {}
             if keep["holder"] == "from payments":    # earlier default -> the bucket name
                 vals["holder"] = "Private funds"

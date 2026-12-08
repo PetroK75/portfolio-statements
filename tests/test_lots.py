@@ -57,3 +57,22 @@ def test_lots_file_recognised_by_its_columns():
     assert f(b"date,gbp_cost,basis,instrument_description,quantity,notes\n")
     assert f(b"date,instrument_description,quantity,currency,cost_ccy,gbp_cost,basis,notes\n")
     assert not f(b"Date;Order #;Transaction;Symbol\n")
+
+
+def test_manual_entries_build_illiquid_holdings_and_close_on_exit(tmp_path):
+    from core.payments import sync_private_funds
+    eng = db.make_engine(f"sqlite:///{tmp_path/'t.db'}")
+    flows = pd.DataFrame([
+        dict(flow_date=date(2022, 1, 1), holding="Example Fund I", holder="Private funds", kind="paid in", currency="USD", amount=1000.0),
+        dict(flow_date=date(2023, 1, 1), holding="example fund  i", holder=None, kind="paid in", currency="USD", amount=500.0),
+        dict(flow_date=date(2024, 1, 1), holding="Example Fund I", holder=None, kind="received", currency="USD", amount=200.0),
+        dict(flow_date=date(2021, 1, 1), holding="Example Loan", holder="Loans", kind="paid in", currency="EUR", amount=300.0),
+        dict(flow_date=date(2025, 1, 1), holding="Example Loan", holder="Loans", kind="exit", currency="EUR", amount=300.0),
+    ])
+    db.replace_rows(eng, db.manual_flows, flows)
+    sync_private_funds(eng)
+    m = db.read_table(eng, db.manual_items).set_index("label")
+    assert m.loc["Example Fund I", "cost_basis"] == pytest.approx(1300) and m.loc["Example Fund I", "holder"] == "Private funds"
+    assert bool(m.loc["Example Fund I", "active"]) and m.loc["Example Fund I", "value"] == pytest.approx(1300)
+    assert m.loc["Example Loan", "cost_basis"] == pytest.approx(0) and not bool(m.loc["Example Loan", "active"])
+    assert m.loc["Example Loan", "holder"] == "Loans"

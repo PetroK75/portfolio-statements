@@ -97,3 +97,70 @@ if len(act):
                     db.set_other_account_currency(eng, r.account, r.base_currency)
                 st.success("Saved.")
                 st.rerun()
+
+
+# ------------------------------------------------------------- manual entries for illiquid holdings
+st.divider()
+st.markdown("#### Manual entries (illiquid holdings)")
+st.caption("Money paid into, or received back from, an illiquid holding that isn't in any statement here: e.g. "
+           "capital calls paid from another bank, a private investment, a shareholder loan and its repayment. Each "
+           "holding's **cost** = everything paid in − everything received, from these entries and from payments "
+           "categorised 'illiquid investment'. An **exit** entry (sale, final repayment) marks the holding as closed "
+           "(value 0). Entries for the same holding name (any capitals or spacing) add up.")
+from core.payments import FLOW_KINDS  # noqa: E402
+
+flows = db.read_table(eng, db.manual_flows)
+fcols = ["id", "flow_date", "holding", "holder", "kind", "currency", "amount", "quantity", "notes"]
+fv = flows.reindex(columns=fcols) if not flows.empty else pd.DataFrame(columns=fcols)
+fv["flow_date"] = pd.to_datetime(fv["flow_date"]).dt.date
+fv = fv.sort_values(["holding", "flow_date"]) if len(fv) else fv
+names = sorted({str(x) for x in list(df.get("label", [])) + list(fv["holding"].dropna()) if str(x).strip()})
+fed = st.data_editor(
+    fv, num_rows="dynamic", hide_index=True, width="stretch", key="flows_editor",
+    column_order=["flow_date", "holding", "holder", "kind", "currency", "amount", "quantity", "notes"],
+    column_config={
+        "flow_date": st.column_config.DateColumn("date", required=True, format="DD/MM/YYYY"),
+        "holding": st.column_config.TextColumn("holding", required=True,
+                                               help="Same name as the holding" + (f" — e.g. {', '.join(names[:6])}" if names else "")),
+        "holder": st.column_config.TextColumn("account", help="Bucket on this page, e.g. Private funds, Loans"),
+        "kind": st.column_config.SelectboxColumn("type", options=FLOW_KINDS, required=True, default="paid in"),
+        "currency": st.column_config.SelectboxColumn(options=["EUR", "USD", "GBP", "CHF"], required=True, default="EUR"),
+        "amount": st.column_config.NumberColumn(required=True, format="accounting", min_value=0.0),
+        "quantity": st.column_config.NumberColumn(format="%.6g"),
+    })
+c1, c2 = st.columns(2)
+if c1.button("Save entries", type="primary"):
+    e = fed.copy()
+    e["kind"] = e["kind"].str.lower()
+    db.replace_rows(eng, db.manual_flows, e)
+    sync_private_funds(eng)
+    st.cache_data.clear()
+    st.success(f"Saved {len(e)} entr{'y' if len(e) == 1 else 'ies'}; holdings updated.")
+    st.rerun()
+with c2.popover("⬆  Upload entries (CSV)"):
+    st.caption("Columns: date, holding, account, type (paid in / received / exit), currency, amount, quantity, notes. "
+               "Rows already saved (same date, holding, type, currency and amount) aren't added twice.")
+    upf = st.file_uploader("Entries CSV", type=["csv"], key="flows_upload", label_visibility="collapsed")
+    if upf is not None:
+        u = pd.read_csv(upf)
+        u.columns = [c.strip().lower() for c in u.columns]
+        new = pd.DataFrame({"flow_date": pd.to_datetime(u["date"], dayfirst=False).dt.date, "holding": u["holding"],
+                            "holder": u.get("account"), "kind": u["type"].str.lower().str.strip(),
+                            "currency": u["currency"].str.upper(), "amount": pd.to_numeric(u["amount"]).abs(),
+                            "quantity": pd.to_numeric(u.get("quantity"), errors="coerce"), "notes": u.get("notes")})
+        bad = ~new["kind"].isin(FLOW_KINDS)
+        if bad.any():
+            st.error(f"{int(bad.sum())} row(s) have a type other than {', '.join(FLOW_KINDS)}.")
+        else:
+            key = lambda d: d["flow_date"].astype(str) + "|" + d["holding"].astype(str).str.upper().str.split().str.join(" ") \
+                + "|" + d["kind"] + "|" + d["currency"] + "|" + d["amount"].round(2).astype(str)
+            have = set(key(flows)) if not flows.empty else set()
+            add = new[~key(new).isin(have)]
+            st.write(f"{len(new)} row(s) in the file, {len(add)} new.")
+            st.dataframe(add, hide_index=True, width="stretch")
+            if len(add) and st.button(f"Add {len(add)} entr{'y' if len(add) == 1 else 'ies'}", type="primary"):
+                db.replace_rows(eng, db.manual_flows, pd.concat([flows, add], ignore_index=True))
+                sync_private_funds(eng)
+                st.cache_data.clear()
+                st.success("Added; holdings updated.")
+                st.rerun()
