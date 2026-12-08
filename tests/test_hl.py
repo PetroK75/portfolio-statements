@@ -169,3 +169,16 @@ def test_fund_and_share_paying_other_fees_gilts_and_takeover(tmp_path):
     assert b["Shares – gains"] == pytest.approx(800)               # £1,800 takeover - £1,000 cost; gilt excluded
     assert any("gilt" in n for n in rep.notes)
     assert b["Interest received"] == pytest.approx(225)          # gilt coupon is income (22 Apr 2025 -> 2025/26)
+
+
+def test_takeover_with_quantityless_lot_uses_whole_cost():
+    import pandas as pd
+    from core.tax_report import build, year_buckets
+    st = hl.parse_one(enc(FS_CAP), "fs")
+    tko = next(t for t in st.transactions if t.description.startswith("Takeover"))
+    tx = pd.DataFrame([dict(account_id=1, trade_date=tko.trade_date, tx_type="sell", instrument_key=tko.instrument_key,
+                            quantity=None, amount=tko.amount, currency="GBP", symbol=tko.symbol, description=tko.description)])
+    lots = pd.DataFrame([dict(lot_date="2014-04-29", gbp_cost=None, basis="purchased", description="Example Foods (old name)",
+                              quantity=None, instrument_key=tko.instrument_key, notes=None, currency="GBP", cost_ccy=1000.0)])
+    rep = build(tx, pd.DataFrame(), lots, pd.DataFrame(), {})
+    assert year_buckets(rep, "2025/26")["Shares – gains"] == pytest.approx(800)

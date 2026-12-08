@@ -184,6 +184,8 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
             q = r.quantity if pd.notna(r.quantity) and r.quantity else None
             if q is None and xfer_qty.get(r.instrument_key):   # quantity of the transfer in
                 q = float(xfer_qty[r.instrument_key])
+            if q is None and len(tko) and r.instrument_key in set(tko["instrument_key"]):
+                q = 1.0     # a cash takeover disposes of the whole holding: the share count doesn't matter
             if q is None:   # infer: later sales + still held - bought in the statements
                 sold = sum(t.qty for t in disp.get(r.instrument_key, []))
                 bought = sum(t.qty for t in acq.get(r.instrument_key, []))
@@ -215,7 +217,7 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
             rep.notes.append(f"{r.symbol}: takeover payment on {d:%d %b %Y} but no shares known before it — add an "
                              "opening lot (date, cost, quantity) for them.")
             continue
-        disp[r.instrument_key].append(Trade(d, q, v, f"takeover (whole holding, {q:g})", ccy=r.currency or "GBP",
+        disp[r.instrument_key].append(Trade(d, q, v, "takeover (whole holding)", ccy=r.currency or "GBP",
                                             amount_ccy=abs(r.amount), fx=gbp_rate(r.currency, d, rates)))
 
     lot_keys = set(lots["instrument_key"].dropna()) if not lots.empty else set()
