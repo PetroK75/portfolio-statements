@@ -160,6 +160,7 @@ manual_items = Table(
     Column("valued_on", Date),
     Column("notes", Text),
     Column("active", Boolean, default=True, nullable=False),
+    Column("tax_scheme", String(10)),                # from its manual entries: EIS | SEIS | VCT | exempt
 )
 
 manual_flows = Table(
@@ -173,6 +174,7 @@ manual_flows = Table(
     Column("amount", Float, nullable=False),               # positive; the kind gives the direction
     Column("quantity", Float),                             # e.g. shares bought (optional)
     Column("notes", Text),
+    Column("tax_scheme", String(10)),                      # EIS | SEIS | VCT | exempt | blank = taxable
 )
 
 opening_lots = Table(
@@ -819,7 +821,8 @@ def sync_illiquid(engine: Engine, items: List[dict]) -> int:
                 conn.execute(insert(manual_items).values(
                     kind="illiquid", label=it["label"], holder=it.get("holder") or "Private funds",
                     currency=it["currency"], value=0.0 if exited else cost, cost_basis=cost,
-                    valued_on=it.get("last_date"), active=not exited, notes=SYNC_NOTE))
+                    valued_on=it.get("last_date"), active=not exited, notes=SYNC_NOTE,
+                    tax_scheme=it.get("tax_scheme") or None))
                 n += 1
                 continue
             if exited and (keep["active"] or (keep["value"] or 0) != 0):     # sold / exited: no value left
@@ -827,6 +830,8 @@ def sync_illiquid(engine: Engine, items: List[dict]) -> int:
                     active=False, value=0.0, valued_on=it.get("last_date")))
                 n += 1
             vals = {}
+            if (it.get("tax_scheme") or None) != (keep.get("tax_scheme") or None):
+                vals["tax_scheme"] = it.get("tax_scheme") or None
             if keep["holder"] == "from payments":    # earlier default -> the bucket name
                 vals["holder"] = "Private funds"
             if keep["currency"] != it["currency"]:   # the fund's currency changed: cost (and untouched value) move

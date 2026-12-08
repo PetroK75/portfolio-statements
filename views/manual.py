@@ -32,12 +32,15 @@ buckets = sorted({str(h).strip() for h in df["holder"].dropna() if str(h).strip(
 edited = st.data_editor(
     df, num_rows="dynamic", hide_index=True, width="stretch", key="manual_editor",
     disabled=["id"],
-    column_order=["holder", "label", "kind", "currency", "value", "cost_basis", "valued_on", "notes", "active"],
+    column_order=["holder", "label", "kind", "tax_scheme", "currency", "value", "cost_basis", "valued_on", "notes",
+                  "active"],
     column_config={
         "holder": st.column_config.TextColumn(
             "account", help="Any name, used to group rows" + (f" — in use: {', '.join(buckets)}" if buckets else ""),
             max_chars=100),
         "kind": st.column_config.SelectboxColumn(options=["cash", "illiquid"], default="cash", required=True),
+        "tax_scheme": st.column_config.TextColumn("tax", disabled=True,
+                                                  help="From the holding's manual entries (EIS / SEIS / VCT / exempt)"),
         "label": st.column_config.TextColumn(required=True),
         "currency": st.column_config.SelectboxColumn(options=["EUR", "USD", "GBP", "CHF"], default="EUR", required=True),
         "value": st.column_config.NumberColumn(required=True, format="accounting"),
@@ -106,18 +109,20 @@ st.caption("Money paid into, or received back from, an illiquid holding that isn
            "capital calls paid from another bank, a private investment, a shareholder loan and its repayment. Each "
            "holding's **cost** = everything paid in − everything received, from these entries and from payments "
            "categorised 'illiquid investment'. An **exit** entry (sale, final repayment) marks the holding as closed "
-           "(value 0). Entries for the same holding name (any capitals or spacing) add up.")
-from core.payments import FLOW_KINDS  # noqa: E402
+           "(value 0). Entries for the same holding name (any capitals or spacing) add up. Mark **tax** as EIS, SEIS, "
+           "VCT or exempt where it applies: private holdings aren't in the Tax page's figures, and those marked are "
+           "flagged as relieved.")
+from core.payments import FLOW_KINDS, TAX_SCHEMES  # noqa: E402
 
 flows = db.read_table(eng, db.manual_flows)
-fcols = ["id", "flow_date", "holding", "holder", "kind", "currency", "amount", "quantity", "notes"]
+fcols = ["id", "flow_date", "holding", "holder", "kind", "currency", "amount", "quantity", "tax_scheme", "notes"]
 fv = flows.reindex(columns=fcols) if not flows.empty else pd.DataFrame(columns=fcols)
 fv["flow_date"] = pd.to_datetime(fv["flow_date"]).dt.date
 fv = fv.sort_values(["holding", "flow_date"]) if len(fv) else fv
 names = sorted({str(x) for x in list(df.get("label", [])) + list(fv["holding"].dropna()) if str(x).strip()})
 fed = st.data_editor(
     fv, num_rows="dynamic", hide_index=True, width="stretch", key="flows_editor",
-    column_order=["flow_date", "holding", "holder", "kind", "currency", "amount", "quantity", "notes"],
+    column_order=["flow_date", "holding", "holder", "kind", "currency", "amount", "quantity", "tax_scheme", "notes"],
     column_config={
         "flow_date": st.column_config.DateColumn("date", required=True, format="DD/MM/YYYY"),
         "holding": st.column_config.TextColumn("holding", required=True,
@@ -127,6 +132,9 @@ fed = st.data_editor(
         "currency": st.column_config.SelectboxColumn(options=["EUR", "USD", "GBP", "CHF"], required=True, default="EUR"),
         "amount": st.column_config.NumberColumn(required=True, format="accounting", min_value=0.0),
         "quantity": st.column_config.NumberColumn(format="%.6g"),
+        "tax_scheme": st.column_config.SelectboxColumn("tax", options=TAX_SCHEMES,
+                                                       help="EIS / SEIS / VCT / exempt: kept out of tax workings. "
+                                                            "Blank = taxable"),
     })
 c1, c2 = st.columns(2)
 if c1.button("Save entries", type="primary"):
@@ -138,7 +146,8 @@ if c1.button("Save entries", type="primary"):
     st.success(f"Saved {len(e)} entr{'y' if len(e) == 1 else 'ies'}; holdings updated.")
     st.rerun()
 with c2.popover("⬆  Upload entries (CSV)"):
-    st.caption("Columns: date, holding, account, type (paid in / received / exit), currency, amount, quantity, notes. "
+    st.caption("Columns: date, holding, account, type (paid in / received / exit), currency, amount, quantity, notes, "
+               "tax (optional: EIS / SEIS / VCT / exempt). "
                "Rows already saved (same date, holding, type, currency and amount) aren't added twice.")
     upf = st.file_uploader("Entries CSV", type=["csv"], key="flows_upload", label_visibility="collapsed")
     if upf is not None:
@@ -147,7 +156,8 @@ with c2.popover("⬆  Upload entries (CSV)"):
         new = pd.DataFrame({"flow_date": pd.to_datetime(u["date"], dayfirst=False).dt.date, "holding": u["holding"],
                             "holder": u.get("account"), "kind": u["type"].str.lower().str.strip(),
                             "currency": u["currency"].str.upper(), "amount": pd.to_numeric(u["amount"]).abs(),
-                            "quantity": pd.to_numeric(u.get("quantity"), errors="coerce"), "notes": u.get("notes")})
+                            "quantity": pd.to_numeric(u.get("quantity"), errors="coerce"), "notes": u.get("notes"),
+                            "tax_scheme": u.get("tax")})
         bad = ~new["kind"].isin(FLOW_KINDS)
         if bad.any():
             st.error(f"{int(bad.sum())} row(s) have a type other than {', '.join(FLOW_KINDS)}.")

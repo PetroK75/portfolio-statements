@@ -207,6 +207,8 @@ else:
             "- **Commissions:** payments you categorise 'commission' on the Payments page are deducted from "
             "capital gains in the tax year paid (your chosen treatment; HMRC allows costs that are incidental to "
             "buying or selling a specific asset).\n"
+            "- **Private holdings** on the Other holdings page (funds, loans, EIS/SEIS companies) aren't in these "
+            "figures; holdings marked EIS, SEIS, VCT or exempt there are relieved by their scheme.\n"
             "- **Dividends** are gross; tax withheld abroad is shown separately. Each amount uses the GBP rate on "
             "its own date.")
 

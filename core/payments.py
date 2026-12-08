@@ -157,8 +157,10 @@ def illiquid_holdings(p: pd.DataFrame, currency_of: Optional[dict] = None,
                 converted += 1
         holder = next((h for h in g["holder"] if isinstance(h, str) and h.strip()), None) if "holder" in g else None
         exited = bool((g["flow_kind"] == "exit").any()) if "flow_kind" in g else False
+        schemes = [s for s in g["tax_scheme"] if isinstance(s, str) and s.strip()] if "tax_scheme" in g else []
+        scheme = max(set(schemes), key=schemes.count) if schemes else None
         out.append({"key": k, "label": " ".join(str(g["label"].iloc[0]).split()), "currency": ccy, "cost": cost,
-                    "holder": holder, "exited": exited,
+                    "holder": holder, "exited": exited, "tax_scheme": scheme,
                     "last_date": pd.Timestamp(g["trade_date"].iloc[-1]).date(), "payments": len(g),
                     "converted": converted, "not_converted": missing,
                     "payment_currencies": ", ".join(sorted(g["currency"].unique()))})
@@ -166,6 +168,7 @@ def illiquid_holdings(p: pd.DataFrame, currency_of: Optional[dict] = None,
 
 
 FLOW_KINDS = ["paid in", "received", "exit"]
+TAX_SCHEMES = ["", "EIS", "SEIS", "VCT", "exempt"]     # blank = taxable
 
 
 def flows_as_payments(f: pd.DataFrame) -> pd.DataFrame:
@@ -177,7 +180,8 @@ def flows_as_payments(f: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame({"trade_date": pd.to_datetime(f["flow_date"]).dt.date, "currency": f["currency"].str.upper(),
                          "amount": sign * pd.to_numeric(f["amount"], errors="coerce").abs(), "label": f["holding"],
                          "category": ILLIQUID, "tx_type": "manual", "description": f.get("notes"),
-                         "holder": f.get("holder"), "flow_kind": f["kind"].str.lower(), "auto": False})
+                         "holder": f.get("holder"), "flow_kind": f["kind"].str.lower(), "auto": False,
+                         "tax_scheme": f.get("tax_scheme")})
 
 
 def sync_private_funds(engine) -> list:
