@@ -275,3 +275,70 @@ def suggest_pairs(p: pd.DataFrame, days: int = 5, tolerance: float = 0.01, fx_to
                     "out_account_id": o.account_id, "in_account_id": i.account_id,
                     "out_fp": o.fingerprint, "in_fp": i.fingerprint, "amount_diff": diff, "days_apart": gap})
     return out
+
+
+# ------------------------------------------------------------- labels from a file
+LABEL_COLUMNS = {"date", "currency", "amount", "label"}
+
+
+def is_labels_file(raw: bytes) -> bool:
+    first = raw[:600].decode("utf-8-sig", errors="replace").splitlines()[:1]
+    cols = {c.strip().lower() for c in (first[0].split(",") if first else [])}
+    return LABEL_COLUMNS <= cols and "holding" not in cols
+
+
+def read_labels(raw: bytes) -> pd.DataFrame:
+    """A CSV with date, currency, amount (signed: money out negative), label and optionally
+    account and category."""
+    import io
+    u = pd.read_csv(io.BytesIO(raw))
+    u.columns = [c.strip().lower() for c in u.columns]
+    out = pd.DataFrame({"date": pd.to_datetime(u["date"]).dt.date,
+                        "account": u["account"] if "account" in u else None,
+                        "currency": u["currency"].astype(str).str.upper().str.strip(),
+                        "amount": pd.to_numeric(u["amount"], errors="coerce"),
+                        "label": u["label"].astype(str).str.strip(),
+                        "category": u["category"] if "category" in u else None})
+    out["category"] = out["category"].where(out["category"].isin(CATEGORIES), None)
+    return out[out["amount"].notna() & (out["label"] != "") & (out["label"].str.lower() != "nan")]
+
+
+def match_labels(p: pd.DataFrame, lab: pd.DataFrame, days: int = 2) -> pd.DataFrame:
+    """Pair each row of a labels file with one payment: same currency, same amount to the
+    cent, dates within `days`; if the file names an account that exists, only that account.
+    Payments that carry a label you saved yourself are never touched (a name the statement
+    gave, 'auto', can be replaced). Each payment is used once; the closest date wins.
+    Returns one row per file row: payment ids/fingerprints (None if no match), the current
+    and new label/category, and 'status' (new, same, no match, kept yours)."""
+    p = p[p["tx_type"] != "expense"] if "tx_type" in p else p
+    names = {str(n).strip().lower() for n in p.get("account_name", pd.Series(dtype=str)).dropna()}
+    used, rows = set(), []
+    pdates = pd.to_datetime(p["trade_date"])
+    for r in lab.itertuples():
+        acc = str(r.account).strip().lower() if isinstance(r.account, str) and r.account.strip() else None
+        c = p[(p["currency"] == r.currency) & ((p["amount"] - r.amount).abs() < 0.005)
+              & ((pdates - pd.Timestamp(r.date)).abs() <= pd.Timedelta(days=days)) & ~p["id"].isin(used)]
+        if acc in names:
+            c = c[c["account_name"].astype(str).str.strip().str.lower() == acc]
+        base = {"date": r.date, "account": r.account if acc else None, "currency": r.currency, "amount": r.amount,
+                "new label": r.label, "new category": r.category if isinstance(r.category, str) else None}
+        if c.empty:
+            rows.append({**base, "status": "no match", "id": None, "account_id": None, "fingerprint": None,
+                         "payment account": None, "label": None, "category": None})
+            continue
+        gap = (pd.to_datetime(c["trade_date"]) - pd.Timestamp(r.date)).abs()
+        m = c.loc[gap.idxmin()]
+        used.add(m["id"])
+        cur_l = None if _blank(m["label"]) else str(m["label"])
+        cur_c = None if _blank(m["category"]) else str(m["category"])
+        mine = cur_l is not None and not bool(m.get("auto", False))
+        if mine:
+            status = "kept yours"
+        elif cur_l == base["new label"] and cur_c == base["new category"]:
+            status = "same"
+        else:
+            status = "new"
+        rows.append({**base, "status": status, "id": m["id"], "account_id": m["account_id"],
+                     "fingerprint": m["fingerprint"], "payment account": m.get("account_name"),
+                     "label": cur_l, "category": cur_c})
+    return pd.DataFrame(rows)

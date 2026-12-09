@@ -7,7 +7,8 @@ import streamlit as st
 
 from core import db, prices
 from core.tax import to_gbp
-from core.payments import CATEGORIES, ILLIQUID, mark_spot_fx, suggest_pairs, sync_private_funds, with_defaults
+from core.payments import (CATEGORIES, ILLIQUID, is_labels_file, mark_spot_fx, match_labels, read_labels,
+                           suggest_pairs, sync_private_funds, with_defaults)
 from core.ui import table
 from core.state import engine
 
@@ -91,6 +92,32 @@ if not cards.empty:
         piv = m.pivot_table(index="month", columns="currency", values="amount", aggfunc="sum", fill_value=0)
         piv = (-piv).sort_index(ascending=False).reset_index()
         table(piv, whole=[c for c in piv.columns if c != "month"])
+
+# ------------------------------------------------------------- labels from a file
+with st.expander("Apply labels from a file"):
+    st.caption("A CSV with columns **date, currency, amount, label** and optionally **account** and **category** "
+               "(amount signed as on the statement: money out negative). Each row is matched to one payment with "
+               "the same currency and amount within 2 days. Labels you saved yourself are never changed.")
+    up = st.file_uploader("Labels CSV", type=["csv"], key="labels_up")
+    if up is not None:
+        raw = up.getvalue()
+        if not is_labels_file(raw):
+            st.error("This file doesn't have the columns date, currency, amount and label.")
+        else:
+            m = match_labels(p_all, read_labels(raw))
+            todo = m[m["status"] == "new"]
+            counts = m["status"].value_counts()
+            st.write(f"**{len(todo)}** to apply · {counts.get('same', 0)} already the same · "
+                     f"{counts.get('kept yours', 0)} kept (your own label) · {counts.get('no match', 0)} not found")
+            show = m[["status", "date", "payment account", "currency", "amount", "label", "category",
+                      "new label", "new category"]].rename(columns={"label": "current label",
+                                                                   "category": "current category"})
+            table(show.sort_values(["status", "date"]))
+            if not todo.empty and st.button(f"Apply {len(todo)} label(s)", type="primary"):
+                for r in todo.to_dict("records"):
+                    db.save_label(eng, int(r["account_id"]), r["fingerprint"], r["new label"], r["new category"])
+                st.success(f"Applied {len(todo)} label(s).")
+                st.rerun()
 
 # ------------------------------------------------------------- all payments
 st.markdown("#### To do: payments to label" )
