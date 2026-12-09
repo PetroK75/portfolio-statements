@@ -169,6 +169,11 @@ def value_positions(pos: pd.DataFrame, tmap: pd.DataFrame, ovr: pd.DataFrame, re
                          else pd.Timestamp(r.as_of)).date(),
             stale=bool(src == "live" and np.busday_count(price_date.date(), today_ts.date()) > STALE_BUSINESS_DAYS),
             pricing=note or ("Yahoo close" if src == "live" else "statement value"),
+            # for the dashboard tabs: value one day / at month start, and the part of each change due to FX
+            units=units, fx_now=f_last, value_prev=v_prev, value_m0=v_m,
+            day_fx=units * p_prev * (f_last - f_prev), mtd_fx=units * p_m * (f_last - f_m),
+            mtd_pct_local=(p_last / p_m - 1) if src in ("live", "model") and p_m else np.nan,
+            price_m0=p_m,
         ))
     return pd.DataFrame(rows)
 
@@ -181,7 +186,9 @@ def value_cash(cash: pd.DataFrame, manual: pd.DataFrame, rep: str, closes: pd.Da
                          label=f"Cash {r.currency}",
                          kind="cash", currency=r.currency, amount=r.amount,
                          value=r.amount * f[0], day_change=r.amount * (f[0] - f[1]),
-                         mtd_change=r.amount * (f[0] - f[2]), cost=np.nan, as_of=r.as_of))
+                         mtd_change=r.amount * (f[0] - f[2]), cost=np.nan, as_of=r.as_of,
+                         fx_now=f[0], value_prev=r.amount * f[1], value_m0=r.amount * f[2],
+                         day_fx=r.amount * (f[0] - f[1]), mtd_fx=r.amount * (f[0] - f[2])))
     if not manual.empty:
         for r in manual[manual["active"].astype(bool)].itertuples():
             f = fx_points(r.currency, rep, closes)
@@ -190,5 +197,8 @@ def value_cash(cash: pd.DataFrame, manual: pd.DataFrame, rep: str, closes: pd.Da
             rows.append(dict(bank="Other", account=holder, label=r.label,
                              kind=r.kind, currency=r.currency, amount=r.value,
                              value=r.value * f[0], day_change=r.value * (f[0] - f[1]),
-                             mtd_change=r.value * (f[0] - f[2]), cost=cost, as_of=r.valued_on))
+                             mtd_change=r.value * (f[0] - f[2]), cost=cost, as_of=r.valued_on,
+                             fx_now=f[0], value_prev=r.value * f[1], value_m0=r.value * f[2],
+                             day_fx=r.value * (f[0] - f[1]), mtd_fx=r.value * (f[0] - f[2]),
+                             tax_scheme=getattr(r, "tax_scheme", None), notes=getattr(r, "notes", None)))
     return pd.DataFrame(rows)
