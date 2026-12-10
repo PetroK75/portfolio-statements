@@ -33,7 +33,7 @@ edited = st.data_editor(
     df, num_rows="dynamic", hide_index=True, width="stretch", key="manual_editor",
     disabled=["id"],
     column_order=["holder", "label", "kind", "tax_scheme", "currency", "value", "cost_basis", "valued_on", "notes",
-                  "active"],
+                  "intercompany", "active"],
     column_config={
         "holder": st.column_config.TextColumn(
             "account", help="Any name, used to group rows" + (f" — in use: {', '.join(buckets)}" if buckets else ""),
@@ -47,11 +47,16 @@ edited = st.data_editor(
         "cost_basis": st.column_config.NumberColumn(format="accounting"),
         "valued_on": st.column_config.DateColumn(default=date.today()),
         "active": st.column_config.CheckboxColumn(default=True),
+        "intercompany": st.column_config.CheckboxColumn(
+            "between you & company", default=False,
+            help="A balance between you and a company you own (e.g. a loan to it, or what it owes you). Tick it "
+                 "on both sides: it counts in each one's own view and cancels out when consolidated."),
     },
 )
 if st.button("Save", type="primary"):
     e = edited.copy()
     e["active"] = e["active"].fillna(True).astype(bool)
+    e["intercompany"] = e["intercompany"].fillna(False).astype(bool)
     e["holder"] = e["holder"].map(lambda h: str(h).strip() if isinstance(h, str) and h.strip() else None)
     db.replace_rows(eng, db.manual_items, e)
     st.cache_data.clear()
@@ -62,6 +67,7 @@ if st.button("Save", type="primary"):
 act = df[df["active"].astype(bool)] if len(df) else df
 if len(act):
     acc_ccy = db.read_table(eng, db.other_accounts)
+    acc_own = {r.name: r.owner for r in acc_ccy.itertuples() if isinstance(getattr(r, "owner", None), str)}
     acc_ccy = {r.name: r.base_currency for r in acc_ccy.itertuples() if isinstance(r.base_currency, str)}
     names = sorted({(h.strip() if isinstance(h, str) and h.strip() else "") for h in act["holder"]})
     targets = {acc_ccy.get(n) or rep for n in names} | {rep}
@@ -85,19 +91,23 @@ if len(act):
     tot = pd.DataFrame(rows).sort_values(f"value {rep}", ascending=False)
     table(tot, whole=("value", "cost", f"value {rep}", "items"))
 
-    with st.expander("Base currency per account"):
+    with st.expander("Base currency and owner per account"):
         cur = pd.DataFrame({"account": [n for n in names if n],
-                            "base_currency": [acc_ccy.get(n, "") for n in names if n]})
+                            "base_currency": [acc_ccy.get(n, "") for n in names if n],
+                            "owner": [acc_own.get(n, "") for n in names if n]})
         if cur.empty:
             st.caption("Give rows an account first.")
         else:
             ced = st.data_editor(cur, hide_index=True, width="stretch", key="acc_ccy_ed", disabled=["account"],
                                  column_config={"base_currency": st.column_config.SelectboxColumn(
                                      "base currency", options=["", "EUR", "USD", "GBP", "CHF"],
-                                     help=f"Blank = your reporting currency ({rep})")})
-            if st.button("Save base currencies"):
+                                     help=f"Blank = your reporting currency ({rep})"),
+                                     "owner": st.column_config.TextColumn(
+                                         "owner", help="Blank = you personally; otherwise e.g. your company's name")})
+            if st.button("Save"):
                 for r in ced.itertuples():
                     db.set_other_account_currency(eng, r.account, r.base_currency)
+                    db.set_other_account_owner(eng, r.account, r.owner)
                 st.success("Saved.")
                 st.rerun()
 

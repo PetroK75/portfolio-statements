@@ -85,6 +85,26 @@ closes = prices.closes(mapped + prices.needed_fx(ccys, rep), start.strftime("%Y-
 vp = value_positions(pos, tmap, ovr, rep, closes, qccy, option_marks=marks)
 vc = value_cash(cash, manual, rep, closes)
 
+# ---------- whose holdings: you, a company you own, or both consolidated ----------
+PERSONAL, CONSOLIDATED = "Personal", "Consolidated"
+_owners = db.owner_map(eng)
+_own = lambda a: _owners.get(str(a).strip() if isinstance(a, str) else "", PERSONAL)  # noqa: E731
+_entities = sorted(set(_owners.values()))
+view = CONSOLIDATED
+if _entities:
+    with st.sidebar:
+        view = st.selectbox("View", [CONSOLIDATED, PERSONAL] + _entities, key="entity_view",
+                            help="Consolidated adds everything up and leaves out balances between you and your "
+                                 "company (they cancel out).")
+_ic = manual["intercompany"].eq(True) if "intercompany" in manual else pd.Series(False, index=manual.index)
+if view == CONSOLIDATED:
+    manual = manual[~_ic]
+    vc = vc[~vc["intercompany"].eq(True)] if "intercompany" in vc else vc
+else:
+    manual = manual[manual["holder"].map(_own) == view] if not manual.empty else manual
+    vp = vp[vp["account"].map(_own) == view] if not vp.empty else vp
+    vc = vc[vc["account"].map(_own) == view] if not vc.empty else vc
+
 # ---------- the dashboard frame: statement valuation + Yahoo fundamentals ----------
 fund_syms = tuple(sorted({t for t in mapped if not prices.is_option_symbol(t) and not t.endswith("=X")}))
 with st.spinner("Loading market data…"):
@@ -240,7 +260,7 @@ def portfolio_commentary(df, day_pct, mtd_pct):
 
 
 t1, t2 = st.columns([5, 1], vertical_alignment="bottom")
-t1.title("Portfolio")
+t1.title("Portfolio" + ("" if view == CONSOLIDATED else f" · {view}"))
 if t2.button("👁  ∗∗∗  Show amounts" if not SHOW else "🙈 Hide amounts", width="stretch",
              help="Monetary amounts are hidden when the page opens. Percentages are always shown."):
     st.session_state.show_amounts = not SHOW

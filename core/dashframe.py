@@ -55,6 +55,14 @@ def _greeks(S, K, T, r, q, vol, pc):
     return delta, vega, theta
 
 
+ALL_COLUMNS = ["ticker", "name", "asset_class", "quantity", "units", "price", "cost_basis", "unrealized_pl",
+               "price_source", "stale", "price_as_of", "sector", "industry", "country", "market_cap", "pe", "fwd_pe",
+               "peg", "pb", "ev_ebitda", "ps", "div_yield", "beta", "profit_margin", "roe", "rev_growth",
+               "debt_to_equity", "expense_ratio", "high_52w", "target_mean", "target_low", "target_high", "rating",
+               "rating_score", "n_analysts", "earnings_date", "eps_estimate", "limited_data", "day_change_pct",
+               "mtd_pct_local", "strike"]
+
+
 def build(vp: pd.DataFrame, vc: pd.DataFrame, md: Dict[str, dict], marks: Dict[str, dict],
           gilt_keys: set) -> pd.DataFrame:
     """vp: value_positions output; vc: value_cash output (cash rows only are used here)."""
@@ -129,6 +137,9 @@ def build(vp: pd.DataFrame, vc: pd.DataFrame, md: Dict[str, dict], marks: Dict[s
     df = pd.DataFrame(rows)
     if df.empty:
         return df
+    for c in ALL_COLUMNS:                  # e.g. a view with only cash: every column the tabs read still exists
+        if c not in df:
+            df[c] = np.nan
     for c in ("market_value", "cost_value", "day_change", "day_fx", "value_prev", "mtd_change", "mtd_fx", "value_m0"):
         df[c] = pd.to_numeric(df[c], errors="coerce")
     df["day_price"] = df["day_change"] - df["day_fx"]

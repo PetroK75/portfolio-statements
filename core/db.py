@@ -24,7 +24,7 @@ import hashlib
 import re
 import json
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import pandas as pd
 from sqlalchemy import (
@@ -162,6 +162,7 @@ manual_items = Table(
     Column("notes", Text),
     Column("active", Boolean, default=True, nullable=False),
     Column("tax_scheme", String(10)),                # from its manual entries: EIS | SEIS | VCT | exempt
+    Column("intercompany", Boolean),                 # a balance between you and your company: left out when consolidated
 )
 
 manual_flows = Table(
@@ -198,12 +199,14 @@ account_settings = Table(
     Column("wrapper", String(20), nullable=False, default="taxable"),   # taxable | ISA | SIPP | other-exempt
     Column("display_name", String(100)),     # your name for the account; the bank's reference stays the key
     Column("base_currency", String(3)),      # your setting; overrides what the statement implies
+    Column("owner", String(100)),            # who owns the account (blank = you personally), e.g. your company
 )
 
 other_accounts = Table(
     "other_accounts", metadata,
     Column("name", String(100), primary_key=True),   # the 'account' you give rows on Other holdings
     Column("base_currency", String(3)),              # totals for that account are shown in it
+    Column("owner", String(100)),                    # who owns it (blank = you personally)
 )
 
 fund_settings = Table(
@@ -756,6 +759,7 @@ def accounts_overview(engine: Engine) -> pd.DataFrame:
                     accounts.c.base_currency.label("statement_base_currency"),
                     account_settings.c.base_currency.label("base_currency"),
                     func.coalesce(account_settings.c.wrapper, "taxable").label("wrapper"),
+                    account_settings.c.owner,
                     last.c.history_from, last.c.latest_statement, last.c.statements)
              .select_from(accounts.outerjoin(account_settings, account_settings.c.account_id == accounts.c.id)
                           .outerjoin(last, last.c.account_id == accounts.c.id))
@@ -764,9 +768,11 @@ def accounts_overview(engine: Engine) -> pd.DataFrame:
 
 
 def save_account_settings(engine: Engine, account_id: int, display_name: Optional[str] = None,
-                          base_currency: Optional[str] = None, wrapper: Optional[str] = None) -> None:
+                          base_currency: Optional[str] = None, wrapper: Optional[str] = None,
+                          owner: Optional[str] = None) -> None:
     vals = {"display_name": (display_name or "").strip() or None,
-            "base_currency": (base_currency or "").strip().upper() or None}
+            "base_currency": (base_currency or "").strip().upper() or None,
+            "owner": (owner or "").strip() or None}
     if wrapper:
         vals["wrapper"] = wrapper
     with engine.begin() as conn:
@@ -808,6 +814,33 @@ def set_other_account_currency(engine: Engine, name: str, ccy: Optional[str]) ->
             conn.execute(update(other_accounts).where(w).values(base_currency=ccy))
         else:
             conn.execute(insert(other_accounts).values(name=name, base_currency=ccy))
+
+
+def set_other_account_owner(engine: Engine, name: str, owner: Optional[str]) -> None:
+    owner = (owner or "").strip() or None
+    with engine.begin() as conn:
+        w = other_accounts.c.name == name
+        if conn.execute(select(other_accounts.c.name).where(w)).first():
+            conn.execute(update(other_accounts).where(w).values(owner=owner))
+        else:
+            conn.execute(insert(other_accounts).values(name=name, owner=owner))
+
+
+def owner_map(engine: Engine) -> Dict[str, str]:
+    """{account name as shown: owner} for statement accounts and Other-holdings accounts.
+    Accounts without an owner are yours personally (not in the map)."""
+    out = {}
+    acc = accounts_overview(engine)
+    for r in acc.itertuples():
+        if isinstance(r.owner, str) and r.owner.strip():
+            for n in (r.display_name, r.account_ref, f"{r.bank} {r.account_ref}"):
+                if isinstance(n, str) and n.strip():
+                    out[n.strip()] = r.owner.strip()
+    oth = read_table(engine, other_accounts)
+    for r in oth.itertuples():
+        if isinstance(getattr(r, "owner", None), str) and r.owner.strip():
+            out[r.name.strip()] = r.owner.strip()
+    return out
 
 
 SYNC_NOTE = "Cost = paid in minus distributions (from payments). Enter the value when you get a valuation."

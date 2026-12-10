@@ -226,7 +226,7 @@ def test_other_account_currency(tmp_path):
     db.set_other_account_currency(eng, "Private funds", "usd")
     db.set_other_account_currency(eng, "Private funds", "EUR")
     t = db.read_table(eng, db.other_accounts)
-    assert t.to_dict("records") == [{"name": "Private funds", "base_currency": "EUR"}]
+    assert t.to_dict("records") == [{"name": "Private funds", "base_currency": "EUR", "owner": None}]
 
 
 def test_reimport_with_comments_and_newer_rows_keeps_labels(tmp_path):

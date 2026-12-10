@@ -200,5 +200,6 @@ def value_cash(cash: pd.DataFrame, manual: pd.DataFrame, rep: str, closes: pd.Da
                              mtd_change=r.value * (f[0] - f[2]), cost=cost, as_of=r.valued_on,
                              fx_now=f[0], value_prev=r.value * f[1], value_m0=r.value * f[2],
                              day_fx=r.value * (f[0] - f[1]), mtd_fx=r.value * (f[0] - f[2]),
-                             tax_scheme=getattr(r, "tax_scheme", None), notes=getattr(r, "notes", None)))
+                             tax_scheme=getattr(r, "tax_scheme", None), notes=getattr(r, "notes", None),
+                             intercompany=bool(getattr(r, "intercompany", False) is True)))
     return pd.DataFrame(rows)
