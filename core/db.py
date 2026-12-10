@@ -163,6 +163,7 @@ manual_items = Table(
     Column("active", Boolean, default=True, nullable=False),
     Column("tax_scheme", String(10)),                # from its manual entries: EIS | SEIS | VCT | exempt
     Column("intercompany", Boolean),                 # a balance between you and your company: left out when consolidated
+    Column("mark", Float),                           # value as a multiple of cost (e.g. 2 = worth twice what it cost)
 )
 
 manual_flows = Table(

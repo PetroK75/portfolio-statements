@@ -235,8 +235,9 @@ def sync_private_funds(engine) -> list:
         return []
     items = illiquid_holdings(x, currency_of, convert)
     db.sync_illiquid(engine, items)
-    from core import funds
+    from core import funds, marks
     funds.apply_marks(engine, x, items, convert)
+    marks.apply(engine)
     return items
 
 

@@ -21,6 +21,47 @@ rep = reporting_currency()
 # payments to illiquid funds (private-equity feeders) are kept as illiquid holdings
 from core.payments import sync_private_funds  # noqa: E402
 sync_private_funds(eng)
+# ------------------------------------------------------------- marks
+from core import marks  # noqa: E402
+
+st.markdown("#### Marks")
+st.caption("Set each illiquid holding's value as a **multiple of its cost** (2 = worth twice what it cost, 0 = written "
+           "off, blank = at cost). Cost comes from your statements and manual entries, so the value follows when "
+           "more is paid in. Commitment funds (feeders) are marked on the **Private funds** page.")
+mk = marks.table(eng)
+if mk.empty:
+    st.caption("No illiquid holdings yet.")
+else:
+    mk = mk.sort_values(["holder", "label"], na_position="last")
+    mk["valued_on"] = pd.to_datetime(mk["valued_on"]).dt.date
+    mk["mark_value"] = [marks.value(c, m_, v) for c, m_, v in zip(mk["cost_basis"], mk["mark"], mk["value"])]
+    med = st.data_editor(
+        mk[["id", "holder", "label", "tax_scheme", "currency", "cost_basis", "mark", "valued_on", "mark_value"]],
+        hide_index=True, width="stretch", key="marks_ed",
+        disabled=["id", "holder", "label", "tax_scheme", "currency", "cost_basis", "mark_value"],
+        column_order=["holder", "label", "tax_scheme", "currency", "cost_basis", "mark", "valued_on", "mark_value"],
+        column_config={"holder": "account", "label": "holding", "tax_scheme": "tax",
+                       "cost_basis": st.column_config.NumberColumn("cost", format="accounting"),
+                       "mark": st.column_config.NumberColumn("mark (× cost)", format="%.2f", min_value=0.0, step=0.05),
+                       "valued_on": st.column_config.DateColumn("mark date", format="DD MMM YYYY"),
+                       "mark_value": st.column_config.NumberColumn("value", format="accounting",
+                                                                   help="cost × mark (as saved)")})
+    if st.button("Save marks", type="primary"):
+        before = mk.set_index("id")
+        n_ = 0
+        for r in med.to_dict("records"):
+            old_m, old_d = before.loc[r["id"], "mark"], before.loc[r["id"], "valued_on"]
+            new_m = None if r["mark"] is None or pd.isna(r["mark"]) else float(r["mark"])
+            same_m = (new_m is None and pd.isna(old_m)) or (new_m is not None and not pd.isna(old_m)
+                                                            and abs(new_m - float(old_m)) < 1e-9)
+            if not same_m or r["valued_on"] != old_d:
+                marks.save(eng, int(r["id"]), new_m, r["valued_on"] or (date.today() if not same_m else None))
+                n_ += 1
+        st.cache_data.clear()
+        st.success(f"Saved {n_} mark(s).")
+        st.rerun()
+st.divider()
+
 df = db.read_table(eng, db.manual_items)
 if df.empty:
     df = pd.DataFrame(columns=[c.name for c in db.manual_items.columns])
@@ -32,8 +73,8 @@ buckets = sorted({str(h).strip() for h in df["holder"].dropna() if str(h).strip(
 edited = st.data_editor(
     df, num_rows="dynamic", hide_index=True, width="stretch", key="manual_editor",
     disabled=["id"],
-    column_order=["holder", "label", "kind", "tax_scheme", "currency", "value", "cost_basis", "valued_on", "notes",
-                  "intercompany", "active"],
+    column_order=["holder", "label", "kind", "tax_scheme", "currency", "value", "cost_basis", "mark", "valued_on",
+                  "notes", "intercompany", "active"],
     column_config={
         "holder": st.column_config.TextColumn(
             "account", help="Any name, used to group rows" + (f" — in use: {', '.join(buckets)}" if buckets else ""),
@@ -45,6 +86,8 @@ edited = st.data_editor(
         "currency": st.column_config.SelectboxColumn(options=["EUR", "USD", "GBP", "CHF"], default="EUR", required=True),
         "value": st.column_config.NumberColumn(required=True, format="accounting"),
         "cost_basis": st.column_config.NumberColumn(format="accounting"),
+        "mark": st.column_config.NumberColumn("mark (× cost)", format="%.2f", disabled=True,
+                                              help="Set in the Marks table above"),
         "valued_on": st.column_config.DateColumn(default=date.today()),
         "active": st.column_config.CheckboxColumn(default=True),
         "intercompany": st.column_config.CheckboxColumn(

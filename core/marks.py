@@ -1,0 +1,56 @@
+"""Marks on illiquid holdings: a value set as a multiple of cost (e.g. 2 = worth twice its cost,
+0 = written off). The cost comes from the statements and manual entries, so the value follows
+when more is paid in. Commitment funds are marked on the Private funds page instead."""
+from __future__ import annotations
+
+from typing import Optional
+
+import pandas as pd
+from sqlalchemy import select, update
+
+from core import db
+from core.funds import FUND_WORDS
+
+
+def table(engine) -> pd.DataFrame:
+    """Active illiquid holdings that can take a mark here (not commitment funds)."""
+    m = db.read_table(engine, db.manual_items)
+    if m.empty:
+        return m
+    m = m[(m["kind"] == "illiquid") & m["active"].astype(bool)]
+    return m[~m["label"].astype(str).str.contains(FUND_WORDS)].copy()
+
+
+def value(cost: Optional[float], mark: Optional[float], current: float) -> float:
+    if mark is None or pd.isna(mark) or cost is None or pd.isna(cost):
+        return current
+    return round(float(cost) * float(mark), 2)
+
+
+def save(engine, item_id: int, mark: Optional[float], valued_on=None) -> None:
+    mark = None if mark is None or pd.isna(mark) else float(mark)
+    with engine.begin() as conn:
+        r = conn.execute(select(db.manual_items).where(db.manual_items.c.id == item_id)).mappings().first()
+        if r is None:
+            return
+        vals = {"mark": mark}
+        if mark is not None and r["cost_basis"] is not None:
+            vals["value"] = value(r["cost_basis"], mark, r["value"])
+        if valued_on is not None and not pd.isna(valued_on):
+            vals["valued_on"] = valued_on
+        conn.execute(update(db.manual_items).where(db.manual_items.c.id == item_id).values(**vals))
+
+
+def apply(engine) -> int:
+    """Keep marked holdings at cost x mark when the cost changes (e.g. a new payment)."""
+    n = 0
+    with engine.begin() as conn:
+        rows = conn.execute(select(db.manual_items).where(db.manual_items.c.mark.isnot(None))).mappings().all()
+        for r in rows:
+            if r["cost_basis"] is None or not r["active"]:
+                continue
+            v = value(r["cost_basis"], r["mark"], r["value"])
+            if abs((r["value"] or 0) - v) > 0.005:
+                conn.execute(update(db.manual_items).where(db.manual_items.c.id == r["id"]).values(value=v))
+                n += 1
+    return n
