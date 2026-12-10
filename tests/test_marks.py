@@ -36,3 +36,11 @@ def test_mark_sets_value_and_follows_cost(tmp_path):
     import pandas as pd
     row = db.read_table(eng, db.manual_items).set_index("label").loc["Startup Ltd"]
     assert pd.isna(row["mark"]) and row["value"] == 50000.0
+
+
+def test_set_currency_keeps_amounts(tmp_path):
+    eng = _eng(tmp_path)
+    i = int(marks.table(eng).set_index("label").loc["Property Fund", "id"])
+    marks.set_currency(eng, i, "gbp")
+    r = db.read_table(eng, db.manual_items).set_index("label").loc["Property Fund"]
+    assert r["currency"] == "GBP" and r["value"] == 100000.0

@@ -26,50 +26,12 @@ from core import marks  # noqa: E402
 
 st.markdown("#### Marks")
 st.caption("Revalue any illiquid holding here: either type a **value**, or set a **mark** as a multiple of its cost "
-           "(2 = worth twice what it cost, 0 = written off). A mark follows the cost when more is paid in; a typed "
-           "value stays as entered. Change the **mark date** too, or it's set to today. Commitment funds (feeders) "
-           "are marked on the **Private funds** page.")
-mk = marks.table(eng)
-if mk.empty:
-    st.caption("No illiquid holdings yet.")
-else:
-    mk = mk.sort_values(["holder", "label"], na_position="last")
-    mk["valued_on"] = pd.to_datetime(mk["valued_on"]).dt.date
-    mk["mark_value"] = [marks.value(c, m_, v) for c, m_, v in zip(mk["cost_basis"], mk["mark"], mk["value"])]
-    med = st.data_editor(
-        mk[["id", "holder", "label", "tax_scheme", "currency", "cost_basis", "mark", "valued_on", "mark_value"]],
-        hide_index=True, width="stretch", key="marks_ed",
-        disabled=["id", "holder", "label", "tax_scheme", "currency", "cost_basis"],
-        column_order=["holder", "label", "tax_scheme", "currency", "cost_basis", "mark", "valued_on", "mark_value"],
-        column_config={"holder": "account", "label": "holding", "tax_scheme": "tax",
-                       "cost_basis": st.column_config.NumberColumn("cost", format="accounting"),
-                       "mark": st.column_config.NumberColumn("mark (× cost)", format="%.2f", min_value=0.0, step=0.05),
-                       "valued_on": st.column_config.DateColumn("mark date", format="DD MMM YYYY"),
-                       "mark_value": st.column_config.NumberColumn("value", format="accounting",
-                                                                   help="Type a value, or leave it and set a mark")})
-    if st.button("Save marks", type="primary"):
-        before = mk.set_index("id")
-        n_ = 0
-        for r in med.to_dict("records"):
-            old_m, old_d = before.loc[r["id"], "mark"], before.loc[r["id"], "valued_on"]
-            new_m = None if r["mark"] is None or pd.isna(r["mark"]) else float(r["mark"])
-            same_m = (new_m is None and pd.isna(old_m)) or (new_m is not None and not pd.isna(old_m)
-                                                            and abs(new_m - float(old_m)) < 1e-9)
-            old_v, new_v = before.loc[r["id"], "mark_value"], r["mark_value"]
-            if same_m and new_v is not None and not pd.isna(new_v) and abs(float(new_v) - float(old_v)) > 0.005:
-                # a value typed directly
-                when = r["valued_on"] if r["valued_on"] != old_d else date.today()
-                marks.set_value(eng, int(r["id"]), float(new_v), when)
-                n_ += 1
-                continue
-            if not same_m or r["valued_on"] != old_d:
-                # a new mark without a new date is dated today
-                when = r["valued_on"] if r["valued_on"] != old_d else (date.today() if not same_m else old_d)
-                marks.save(eng, int(r["id"]), new_m, when)
-                n_ += 1
-        st.cache_data.clear()
-        st.success(f"Saved {n_} mark(s).")
-        st.rerun()
+           "(2 = worth twice what it cost, 0 = written off), and pick its **currency**. A mark follows the cost when "
+           "more is paid in; a typed value stays as entered. Change the **mark date** too, or it's set to today. "
+           "Commitment funds (feeders) are marked on the **Private funds** page.")
+from core import marks_ui  # noqa: E402
+
+marks_ui.editor(eng, "marks_ed")
 st.divider()
 
 df = db.read_table(eng, db.manual_items)

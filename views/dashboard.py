@@ -743,7 +743,14 @@ with tabs[5]:
             })
         st.caption("Paid in and distributions count payments in the holding's own currency. Categories are guessed "
                    "from the name and account (EIS/SEIS/VCT = Venture).")
-    st.page_link("views/manual.py", label="Edit illiquid holdings on Other holdings", icon="🏠")
+    st.subheader("Currency & marks")
+    st.caption("Pick each holding's currency and revalue it: type a **value**, or set a **mark** as a multiple of its "
+               "cost. Commitment funds are marked on the **Private funds** page.")
+    from core import marks_ui  # noqa: E402
+    marks_ui.editor(eng, "dash_marks_ed", only_ids=set(manual["id"]) if "id" in manual else None)
+    c_ = st.columns(2)
+    c_[0].page_link("views/funds.py", label="Private funds (commitments)", icon="🏛️")
+    c_[1].page_link("views/manual.py", label="All other holdings", icon="🏠")
 
 # ======================= HOLDINGS (data) =======================
 with tabs[6]:

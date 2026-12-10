@@ -63,3 +63,13 @@ def set_value(engine, item_id: int, new_value: float, valued_on=None) -> None:
         vals["valued_on"] = valued_on
     with engine.begin() as conn:
         conn.execute(update(db.manual_items).where(db.manual_items.c.id == item_id).values(**vals))
+
+
+CURRENCIES = ["EUR", "GBP", "USD", "CHF", "CAD", "JPY", "AUD", "SEK", "NOK", "DKK", "HKD", "SGD"]
+
+
+def set_currency(engine, item_id: int, ccy: str) -> None:
+    """The holding's own currency. The amounts stay as they are (they are taken to be in the new
+    currency), so use this to correct a wrong currency, not to convert."""
+    with engine.begin() as conn:
+        conn.execute(update(db.manual_items).where(db.manual_items.c.id == item_id).values(currency=ccy.upper()))
