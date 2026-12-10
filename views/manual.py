@@ -55,7 +55,9 @@ else:
             same_m = (new_m is None and pd.isna(old_m)) or (new_m is not None and not pd.isna(old_m)
                                                             and abs(new_m - float(old_m)) < 1e-9)
             if not same_m or r["valued_on"] != old_d:
-                marks.save(eng, int(r["id"]), new_m, r["valued_on"] or (date.today() if not same_m else None))
+                # a new mark without a new date is dated today
+                when = r["valued_on"] if r["valued_on"] != old_d else (date.today() if not same_m else old_d)
+                marks.save(eng, int(r["id"]), new_m, when)
                 n_ += 1
         st.cache_data.clear()
         st.success(f"Saved {n_} mark(s).")
