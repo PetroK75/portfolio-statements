@@ -38,6 +38,7 @@ pg = st.navigation({
     "Portfolio": [
         st.Page("views/dashboard.py", title="Dashboard", icon="📊", default=True),
         st.Page("views/manual.py", title="Other holdings", icon="🏠"),
+        st.Page("views/funds.py", title="Private funds", icon="🏛️"),
         st.Page("views/payments.py", title="Payments", icon="💸"),
         st.Page("views/tax.py", title="Tax (UK)", icon="🧾"),
     ],

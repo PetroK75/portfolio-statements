@@ -191,9 +191,9 @@ def flows_as_payments(f: pd.DataFrame) -> pd.DataFrame:
                          "tax_scheme": f.get("tax_scheme")})
 
 
-def sync_private_funds(engine) -> list:
-    """Bring the illiquid holdings on Other holdings in line with the payments.
-    Payments in another currency than the fund's are converted at that day's rate."""
+def illiquid_payments(engine):
+    """(payments categorised as illiquid investments incl. manual entries, {fund_key: currency}, convert)
+    convert(amount, from_ccy, to_ccy, date) uses that day's rate (None if no rate)."""
     from core import db, prices
     from core.tax import gbp_rate
     p = with_defaults(db.payments(engine))
@@ -202,7 +202,7 @@ def sync_private_funds(engine) -> list:
         p = pd.concat([p, flows], ignore_index=True) if not p.empty else flows
     x = p[p["category"] == ILLIQUID] if not p.empty else p
     if x.empty:
-        return []
+        return x, {}, (lambda *a: None)
     m = db.read_table(engine, db.manual_items)
     currency_of = {}
     if not m.empty:
@@ -217,11 +217,26 @@ def sync_private_funds(engine) -> list:
         rates = prices.gbp_rates(tuple(sorted(ccys - {"GBP"})), start)
 
     def convert(amount, frm, to, on):
+        if frm == to:
+            return amount
         a, b = gbp_rate(frm, on, rates), gbp_rate(to, on, rates)
         return amount * a / b if a and b else None
 
-    items = illiquid_holdings(p, currency_of, convert)
+    return x, currency_of, convert
+
+
+def sync_private_funds(engine) -> list:
+    """Bring the illiquid holdings on Other holdings in line with the payments.
+    Payments in another currency than the fund's are converted at that day's rate.
+    Funds with a mark on the Private funds page are then valued from it."""
+    from core import db
+    x, currency_of, convert = illiquid_payments(engine)
+    if x.empty:
+        return []
+    items = illiquid_holdings(x, currency_of, convert)
     db.sync_illiquid(engine, items)
+    from core import funds
+    funds.apply_marks(engine, x, items, convert)
     return items
 
 

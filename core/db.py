@@ -206,6 +206,24 @@ other_accounts = Table(
     Column("base_currency", String(3)),              # totals for that account are shown in it
 )
 
+fund_settings = Table(
+    "fund_settings", metadata,
+    Column("fund_key", String(255), primary_key=True),      # fund name, normalised (see payments.fund_key)
+    Column("display_name", String(255)),                   # e.g. the underlying fund behind a feeder
+    Column("commitment", Float),                           # in the fund's currency
+    Column("unfunded_override", Float),                    # still to pay, as the manager reports it
+    Column("mark", Float),                                 # value as a multiple of the commitment
+    Column("mark_date", Date),
+    Column("updated_at", DateTime(timezone=True), default=_now, onupdate=_now),
+)
+
+fund_gains = Table(
+    "fund_gains", metadata,                                # distributions that were gains, not capital back
+    Column("fund_key", String(255), primary_key=True),
+    Column("flow_date", Date, primary_key=True),
+    Column("amount", Float, primary_key=True),
+)
+
 tx_labels = Table(
     "tx_labels", metadata,
     Column("account_id", Integer, ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True),
