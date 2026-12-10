@@ -104,7 +104,9 @@ with st.expander("Apply labels from a file"):
         if not is_labels_file(raw):
             st.error("This file doesn't have the columns date, currency, amount and label.")
         else:
-            m = match_labels(p_all, read_labels(raw))
+            repl = st.checkbox("Replace labels already set", value=False,
+                               help="Off: labels you (or the statement's own comments) set are kept.")
+            m = match_labels(p_all, read_labels(raw), replace=repl)
             todo = m[m["status"] == "new"]
             counts = m["status"].value_counts()
             st.write(f"**{len(todo)}** to apply · {counts.get('same', 0)} already the same · "

@@ -53,3 +53,8 @@ def test_matching_rules():
 def test_unknown_category_dropped():
     lab = read_labels(b"date,currency,amount,label,category\n2024-03-01,EUR,-500,Rent,bogus\n")
     assert lab["category"].iloc[0] is None
+
+
+def test_replace_option_overrides_own_labels():
+    m = match_labels(_p(), read_labels(CSV), replace=True)
+    assert m["status"].iloc[4] == "new"

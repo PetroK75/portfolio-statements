@@ -63,6 +63,29 @@ if st.button("Save", type="primary"):
     st.success("Saved.")
     st.rerun()
 
+with st.expander("Add or update rows from a file"):
+    st.caption("A CSV with columns **account, label, kind** (cash / illiquid)**, currency, value**, and optionally "
+               "cost_basis, valued_on, notes, **intercompany** (yes for a balance between you and your company) and "
+               "**owner** (who owns that account; blank = you). A label that matches an existing row updates it; "
+               "anything else is added. Nothing is saved until you apply.")
+    from core import items_file  # noqa: E402
+    up_items = st.file_uploader("Holdings CSV", type=["csv"], key="items_up")
+    if up_items is not None:
+        raw_items = up_items.getvalue()
+        if not items_file.is_items_file(raw_items):
+            st.error("This file needs the columns account, label, kind, currency and value.")
+        else:
+            ip = items_file.plan(eng, items_file.read(raw_items))
+            st.write(f"**{int((ip['action'] == 'add').sum())}** to add · **{int((ip['action'] == 'update').sum())}** "
+                     f"to update · {int((ip['action'] == 'invalid').sum())} invalid")
+            table(ip[["action", "holder", "label", "kind", "currency", "value", "intercompany", "owner", "was_account",
+                      "was_value"]].rename(columns={"holder": "account"}))
+            if (ip["action"] != "invalid").any() and st.button("Apply rows", type="primary"):
+                n_ = items_file.apply(eng, ip)
+                st.cache_data.clear()
+                st.success(f"Applied {n_} row(s).")
+                st.rerun()
+
 # ------------------------------------------------------------- totals per account
 act = df[df["active"].astype(bool)] if len(df) else df
 if len(act):

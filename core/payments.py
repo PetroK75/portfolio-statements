@@ -318,7 +318,7 @@ def read_labels(raw: bytes) -> pd.DataFrame:
     return out[out["amount"].notna() & (out["label"] != "") & (out["label"].str.lower() != "nan")]
 
 
-def match_labels(p: pd.DataFrame, lab: pd.DataFrame, days: int = 2) -> pd.DataFrame:
+def match_labels(p: pd.DataFrame, lab: pd.DataFrame, days: int = 2, replace: bool = False) -> pd.DataFrame:
     """Pair each row of a labels file with one payment: same currency, same amount to the
     cent, dates within `days`; if the file names an account that exists, only that account.
     Payments that carry a label you saved yourself are never touched (a name the statement
@@ -346,7 +346,7 @@ def match_labels(p: pd.DataFrame, lab: pd.DataFrame, days: int = 2) -> pd.DataFr
         used.add(m["id"])
         cur_l = None if _blank(m["label"]) else str(m["label"])
         cur_c = None if _blank(m["category"]) else str(m["category"])
-        mine = cur_l is not None and not bool(m.get("auto", False))
+        mine = cur_l is not None and not bool(m.get("auto", False)) and not replace
         if mine:
             status = "kept yours"
         elif cur_l == base["new label"] and cur_c == base["new category"]:
