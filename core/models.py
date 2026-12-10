@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, asdict
 from datetime import date
 from typing import Optional, List, Dict
 
-BANKS = ["IBKR", "Saxo", "HL", "SQ", "Generali", "Wise", "Other"]
+BANKS = ["IBKR", "Saxo", "HL", "SQ", "Generali", "Wise", "Property", "Other"]
 
 # Transaction types used across all banks.
 TX_TYPES = [

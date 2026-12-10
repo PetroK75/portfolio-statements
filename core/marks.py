@@ -54,3 +54,12 @@ def apply(engine) -> int:
                 conn.execute(update(db.manual_items).where(db.manual_items.c.id == r["id"]).values(value=v))
                 n += 1
     return n
+
+
+def set_value(engine, item_id: int, new_value: float, valued_on=None) -> None:
+    """A valuation entered directly (e.g. a house or a painting): clears any mark, so it stays as typed."""
+    vals = {"value": float(new_value), "mark": None}
+    if valued_on is not None and not pd.isna(valued_on):
+        vals["valued_on"] = valued_on
+    with engine.begin() as conn:
+        conn.execute(update(db.manual_items).where(db.manual_items.c.id == item_id).values(**vals))
