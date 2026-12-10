@@ -15,11 +15,13 @@ def fx_ticker(ccy: str, rep: str) -> str:
     return f"{ccy}{rep}=X"
 
 
-@st.cache_data(ttl=60, show_spinner="Fetching live prices…")
+@st.cache_data(ttl=900, show_spinner="Fetching live prices…")
 def closes(tickers: Tuple[str, ...], start: str) -> pd.DataFrame:
-    """Daily closes from `start` (YYYY-MM-DD) to today; columns = tickers."""
+    """Daily closes from `start` (YYYY-MM-DD) to today; columns = tickers. Kept for 15 minutes;
+    df.attrs['fetched_at'] says when (UTC)."""
     if not tickers:
         return pd.DataFrame()
+    from datetime import datetime, timezone
     import yfinance as yf
     df = yf.download(list(tickers), start=start, interval="1d", auto_adjust=False,
                      progress=False, group_by="column", threads=True)
@@ -41,7 +43,9 @@ def closes(tickers: Tuple[str, ...], start: str) -> pd.DataFrame:
     except Exception:
         pass
     # no forward-fill: a missing day must stay visible so stale prices can be detected
-    return c.sort_index()
+    c = c.sort_index()
+    c.attrs["fetched_at"] = datetime.now(timezone.utc).isoformat()
+    return c
 
 
 def _official_price(ticker: str, day: pd.Timestamp) -> Optional[float]:

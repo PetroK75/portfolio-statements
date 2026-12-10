@@ -107,7 +107,6 @@ if c1.button("Save", type="primary"):
         st.stop()
     e["description"] = [d if isinstance(d, str) and d.strip() else known.get(k, k) for d, k in zip(e["description"], e["instrument_key"])]
     db.replace_rows(eng, db.opening_lots, e)
-    st.cache_data.clear()
     st.success(f"Saved {len(e)} lot(s).")
     st.rerun()
 out = ed.drop(columns=["id", "£ per unit", "per unit (ccy)", "GBP used", "how"]).rename(columns={"lot_date": "date", "instrument_description": "description"})

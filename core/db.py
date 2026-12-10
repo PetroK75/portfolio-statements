@@ -228,6 +228,14 @@ fund_gains = Table(
     Column("amount", Float, primary_key=True),
 )
 
+market_cache = Table(
+    "market_cache", metadata,                           # last good company data per Yahoo ticker
+    Column("ticker", String(40), primary_key=True),
+    Column("data", Text),                               # JSON: info, earnings date, EPS estimate
+    Column("fetched_at", DateTime),                     # last successful fetch (UTC)
+    Column("tried_at", DateTime),                       # last attempt, successful or not (UTC)
+)
+
 tx_labels = Table(
     "tx_labels", metadata,
     Column("account_id", Integer, ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True),

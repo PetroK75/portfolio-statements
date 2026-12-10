@@ -119,7 +119,6 @@ for u in entries:
         table(add, plain=("quantity",))
         if st.button(f"Add {len(add)} manual entr{'y' if len(add) == 1 else 'ies'}", type="primary", key=f"add_{u.name}"):
             n = manual_entries.add(engine(), add)
-            st.cache_data.clear()
             st.success(f"Added {n}; holdings on the Other holdings page updated.")
             st.rerun()
 for u in lots:
@@ -201,7 +200,6 @@ else:
                             f"{res['transactions_new']} new, {res['transactions_skipped']} duplicates skipped"
                             + (f", {res['labels_from_comments']} labels from comments" if res.get("labels_from_comments") else ""))
             st.session_state.pop("batch", None)
-            st.cache_data.clear()
             st.success(f"Imported {done} statement(s).\n\n" + "\n".join(f"- {m}" for m in msgs))
             # find Yahoo tickers for any new holdings so they're priced live straight away
             from core import automap, prices
@@ -248,5 +246,4 @@ else:
         iid = st.selectbox("Import id", hist["id"].tolist())
         if st.button("Delete this import and its positions/transactions"):
             db.delete_import(engine(), int(iid))
-            st.cache_data.clear()
             st.rerun()

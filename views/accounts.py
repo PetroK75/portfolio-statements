@@ -61,6 +61,5 @@ if dupes:
 if st.button("Save", type="primary"):
     for r in ed.itertuples():
         db.save_account_settings(eng, int(r.account_id), r.display_name, r.base_currency, r.wrapper, r.owner)
-    st.cache_data.clear()
     st.success("Saved.")
     st.rerun()

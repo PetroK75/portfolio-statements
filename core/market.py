@@ -168,3 +168,86 @@ def fetch_headlines(query: str, n: int = 1) -> list:
         if len(out) >= n:
             break
     return out
+
+
+# ---------- company data kept in the database (Yahoo rate-limits shared cloud servers) ----------
+def _ok(r: Dict) -> bool:
+    info = r.get("info") or {}
+    return bool(info.get("quoteType")) and not info.get("_fallback")
+
+
+def _to_json(r: Dict) -> str:
+    import json
+    return json.dumps({"info": r.get("info") or {}, "earnings_date": r.get("earnings_date"),
+                       "eps_estimate": r.get("eps_estimate")}, default=str)
+
+
+def _from_json(s: str) -> Dict:
+    import json
+    d = json.loads(s)
+    ed = d.get("earnings_date")
+    if ed:
+        try:
+            ed = dt.date.fromisoformat(str(ed)[:10])
+        except ValueError:
+            ed = None
+    if ed is not None and ed < dt.date.today():
+        ed = None                                     # already reported
+    return {"info": d.get("info") or {}, "earnings_date": ed, "eps_estimate": _num(d.get("eps_estimate"))}
+
+
+def fundamentals_cached(engine, symbols: tuple, max_age_hours: float = 24, retry_hours: float = 2,
+                        batch: int = 20, force: bool = False):
+    """Company data per ticker: the stored copy, refreshed from Yahoo when older than a day.
+    At most `batch` tickers are fetched per call, three at a time, and fetching stops as soon as
+    Yahoo starts refusing. A failed ticker isn't tried again for `retry_hours`.
+    Returns ({ticker: {info, earnings_date, eps_estimate}}, meta) with meta = oldest / newest
+    fetch time (UTC), how many tickers have data, and how many are still to refresh."""
+    from sqlalchemy import insert, select, update
+    from core import db
+    now = dt.datetime.utcnow()
+    have = {}
+    if symbols:
+        with engine.connect() as conn:
+            for r in conn.execute(select(db.market_cache).where(db.market_cache.c.ticker.in_(list(symbols)))).mappings():
+                have[r["ticker"]] = dict(r)
+    due = []
+    for s in symbols:
+        r = have.get(s)
+        fresh = r and r["fetched_at"] and (now - r["fetched_at"]).total_seconds() < max_age_hours * 3600
+        recently_tried = r and r["tried_at"] and (now - r["tried_at"]).total_seconds() < retry_hours * 3600
+        if force or (not fresh and not recently_tried):
+            due.append(s)
+    fetched, refused = {}, 0
+    for i in range(0, min(len(due), batch), 3):
+        chunk = due[i:i + 3]
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            res = list(ex.map(_fetch_one, chunk))
+        for s, r in zip(chunk, res):
+            fetched[s] = r
+        if not any(_ok(r) for r in res):
+            refused += 1
+            break                                     # Yahoo is refusing: stop and try later
+        time.sleep(0.5)
+    if fetched:
+        with engine.begin() as conn:
+            for s, r in fetched.items():
+                vals = {"tried_at": now}
+                if _ok(r):
+                    vals.update(data=_to_json(r), fetched_at=now)
+                if s in have:
+                    conn.execute(update(db.market_cache).where(db.market_cache.c.ticker == s).values(**vals))
+                else:
+                    conn.execute(insert(db.market_cache).values(ticker=s, **vals))
+                    have[s] = {"ticker": s, "data": None, "fetched_at": None}
+                have[s].update(vals)
+    out, times = {}, []
+    for s in symbols:
+        r = have.get(s)
+        if r and r.get("data"):
+            out[s] = _from_json(r["data"])
+            times.append(r["fetched_at"])
+    meta = {"oldest": min(times) if times else None, "newest": max(times) if times else None,
+            "with_data": len(out), "total": len(symbols), "refused": bool(refused),
+            "still_due": max(0, len(due) - sum(1 for r in fetched.values() if _ok(r)))}
+    return out, meta

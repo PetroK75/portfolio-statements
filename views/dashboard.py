@@ -107,8 +107,9 @@ else:
 
 # ---------- the dashboard frame: statement valuation + Yahoo fundamentals ----------
 fund_syms = tuple(sorted({t for t in mapped if not prices.is_option_symbol(t) and not t.endswith("=X")}))
-with st.spinner("Loading market data…"):
-    md = market.fundamentals(fund_syms) if fund_syms else {}
+with st.spinner("Loading company data…"):
+    md, md_meta = market.fundamentals_cached(eng, fund_syms, force=st.session_state.pop("refresh_fund", False)) \
+        if fund_syms else ({}, {"oldest": None, "with_data": 0, "total": 0, "refused": False, "still_due": 0})
 df_all = dashframe.build(vp, vc, md, marks, set(gilt_held))
 
 # illiquid holdings: values from Other holdings, paid in / distributions from payments and manual entries
@@ -261,6 +262,14 @@ def portfolio_commentary(df, day_pct, mtd_pct):
 
 t1, t2 = st.columns([5, 1], vertical_alignment="bottom")
 t1.title("Portfolio" + ("" if view == CONSOLIDATED else f" · {view}"))
+_fa = closes.attrs.get("fetched_at") if hasattr(closes, "attrs") else None
+_last_q = max((d for d in vp["price_as_of"] if d), default=None) if not vp.empty and "price_as_of" in vp else None
+_fd = md_meta.get("oldest")
+st.caption(" · ".join(x for x in [
+    f"Prices fetched {pd.Timestamp(_fa).tz_convert('Europe/London'):%d %b %H:%M} UK (kept 15 min)" if _fa else None,
+    f"latest quote {pd.Timestamp(_last_q):%d %b %Y}" if _last_q else None,
+    f"company data {pd.Timestamp(_fd):%d %b %H:%M} UTC ({md_meta['with_data']}/{md_meta['total']} holdings)"
+    if _fd else None] if x))
 if t2.button("👁  ∗∗∗  Show amounts" if not SHOW else "🙈 Hide amounts", width="stretch",
              help="Monetary amounts are hidden when the page opens. Percentages are always shown."):
     st.session_state.show_amounts = not SHOW
@@ -345,13 +354,13 @@ with tabs[0]:
         st.info("No liquid holdings in the selected accounts.")
     else:
         stmt = df[df["price_source"] == "Statement"]
-        stmt = stmt[stmt["asset_class"] != "Cash"]
+        stmt = stmt[~stmt["asset_class"].isin(["Cash", "Loan"])]
         if len(stmt):
             st.warning(f"Not live: {len(stmt)} holding(s) are valued at statement prices — "
                        f"{', '.join(stmt['ticker'].astype(str))}. Map a ticker on the **Mapping & overrides** page.")
-        if df["limited_data"].eq(True).any():
-            st.info(f"Yahoo is limiting requests right now, so {int(df['limited_data'].eq(True).sum())} "
-                    "positions show no valuation/analyst data. Values are unaffected; press **Refresh prices** later.")
+        if md_meta.get("refused") or md_meta.get("still_due"):
+            st.caption(f"Company data: {md_meta['with_data']} of {md_meta['total']} holdings; Yahoo is refusing some "
+                       "requests, so the rest is fetched over the next loads (stored copies are used meanwhile).")
         tot = df["market_value"].sum()
         withcost = df[(df["asset_class"] != "Cash") & df["cost_value"].notna()]
         cost = withcost["cost_value"].sum()
@@ -473,6 +482,9 @@ with tabs[2]:
     else:
         stocks = df[df["asset_class"] == "Stock"]
         funds = df[df["asset_class"].isin(["ETF", "Fund"])]
+        if st.button("Refresh company data now", key="refresh_fund_btn"):
+            st.session_state["refresh_fund"] = True
+            st.rerun()
         st.subheader("Aggregate (value-weighted)")
         st.caption("P/E aggregates use total value ÷ total look-through earnings (harmonic mean), excluding "
                    "loss-makers. Stocks only.")
@@ -804,7 +816,7 @@ with tabs[6]:
                 st.caption("In each trade's currency, as reported by the bank.")
 
 # ======================= NET WORTH (first tab; rendered last so all parts are computed) =======================
-CLASS_ORDER = ["Cash", "Cash equivalent", "Stock", "ETF", "Fund", "Bond", "Crypto", "Option", "Other"]
+CLASS_ORDER = ["Cash", "Cash equivalent", "Stock", "ETF", "Fund", "Bond", "Crypto", "Option", "Other", "Loan"]
 with nw_tab:
     liq = df if not df.empty else pd.DataFrame(columns=["asset_class", "market_value", "quote_ccy"])
     ilq = il_all if not il_all.empty else pd.DataFrame(columns=["category", "net", "currency"])

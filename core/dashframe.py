@@ -18,7 +18,8 @@ BOND_WORDS = re.compile(r"\b(BTP|gilt|treasury|bund|OAT|bond|notes?)\b|\d+(\.\d+
 YAHOO_CLASS = {"EQUITY": "Stock", "ETF": "ETF", "MUTUALFUND": "Fund", "CRYPTOCURRENCY": "Crypto"}
 STATEMENT_CLASS = {"stk": "Stock", "stock": "Stock", "stocks": "Stock", "share": "Stock", "shares": "Stock",
                    "etf": "ETF", "etfs": "ETF", "fund": "Fund", "funds": "Fund", "mutual fund": "Fund",
-                   "bond": "Bond", "bonds": "Bond", "crypto": "Crypto", "option": "Option", "options": "Option"}
+                   "bond": "Bond", "bonds": "Bond", "crypto": "Crypto", "option": "Option", "options": "Option",
+                   "loan": "Loan", "mortgage": "Loan"}
 
 
 def _f(x) -> Optional[float]:

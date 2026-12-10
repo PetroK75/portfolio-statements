@@ -74,7 +74,6 @@ if st.button("Save", type="primary"):
     e["intercompany"] = e["intercompany"].fillna(False).astype(bool)
     e["holder"] = e["holder"].map(lambda h: str(h).strip() if isinstance(h, str) and h.strip() else None)
     db.replace_rows(eng, db.manual_items, e)
-    st.cache_data.clear()
     st.success("Saved.")
     st.rerun()
 
@@ -97,7 +96,6 @@ with st.expander("Add or update rows from a file"):
                       "was_value"]].rename(columns={"holder": "account"}))
             if (ip["action"] != "invalid").any() and st.button("Apply rows", type="primary"):
                 n_ = items_file.apply(eng, ip)
-                st.cache_data.clear()
                 st.success(f"Applied {n_} row(s).")
                 st.rerun()
 
@@ -190,7 +188,6 @@ if c1.button("Save entries", type="primary"):
     e["kind"] = e["kind"].str.lower()
     db.replace_rows(eng, db.manual_flows, e)
     sync_private_funds(eng)
-    st.cache_data.clear()
     st.success(f"Saved {len(e)} entr{'y' if len(e) == 1 else 'ies'}; holdings updated.")
     st.rerun()
 with c2.popover("⬆  Upload entries (CSV)"):
@@ -207,6 +204,5 @@ with c2.popover("⬆  Upload entries (CSV)"):
         st.dataframe(add, hide_index=True, width="stretch")
         if len(add) and st.button(f"Add {len(add)} entr{'y' if len(add) == 1 else 'ies'}", type="primary"):
             manual_entries.add(eng, add)
-            st.cache_data.clear()
             st.success("Added; holdings updated.")
             st.rerun()

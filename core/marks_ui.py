@@ -63,6 +63,5 @@ def editor(engine, key: str, only_ids: Optional[set] = None) -> None:
                 marks.save(engine, rid, new_m, when)
                 changed = True
             n_ += changed
-        st.cache_data.clear()
         st.success(f"Saved {n_} holding(s).")
         st.rerun()
