@@ -63,7 +63,28 @@ def _positions_net_of_moves(engine):
     """Current positions, without holdings that later moved to another of your accounts.
     Kept in memory until something is written (see db._cached): the pairing is slow."""
     from core import db
-    return drop_moved(db.current_positions(engine), db.all_transactions(engine))
+    from core.trace_cost import fill_missing_costs
+    tx = db.all_transactions(engine)
+    return fill_missing_costs(drop_moved(db.current_positions(engine), tx), tx, fx=_historic_fx(tx))
+
+
+def _historic_fx(tx):
+    """fx(amount, from, to, date) at that day's Yahoo rate (via GBP); rates are fetched only if needed."""
+    rates = {}
+
+    def fx(amount, f, t, on):
+        from core import prices
+        from core.tax import to_gbp
+        if not rates:
+            ccys = tuple(sorted(set(tx["currency"].dropna()) - {"GBP"}))
+            start = str(pd.to_datetime(tx["trade_date"]).min().date() - pd.Timedelta(days=10)) if len(tx) else "2017-01-01"
+            try:
+                rates.update(prices.gbp_rates(ccys, start) or {"_": None})
+            except Exception:
+                rates["_"] = None
+        a, one = to_gbp(amount, f, on, rates), to_gbp(1.0, t, on, rates)
+        return a / one if a is not None and one else None
+    return fx
 
 
 def positions_net_of_moves(engine):
