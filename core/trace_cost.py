@@ -11,15 +11,12 @@ import pandas as pd
 EPS = 1e-9
 
 
-def _pools(tx: pd.DataFrame, target: dict = None, fx=None):
-    """Per instrument: (units, cost, currency, bought) after all transactions, across all accounts.
-    target: {instrument: currency} to keep the cost in; fx(amount, from_ccy, to_ccy, date) → amount or None
-    converts a buy made in another currency at that day's rate."""
-    target = target or {}
+def _prepare(tx: pd.DataFrame) -> pd.DataFrame:
+    """Share movements only, oldest first, with same-line corporate-action legs on one day netted."""
     t = tx[tx["instrument_key"].notna() & tx["quantity"].notna()
            & tx["tx_type"].isin(["buy", "sell", "transfer_in", "transfer_out", "corporate_action"])].copy()
     if t.empty:
-        return {}
+        return t
     t["trade_date"] = pd.to_datetime(t["trade_date"])
     ca_rows = t["tx_type"] == "corporate_action"
     if ca_rows.any():                       # a ticker change shows as -N and +N of the same line: it cancels out
@@ -27,13 +24,12 @@ def _pools(tx: pd.DataFrame, target: dict = None, fx=None):
                   .agg(quantity=("quantity", "sum"), currency=("currency", "first"), amount=("amount", "sum")))
         ca_net = ca_net[ca_net["quantity"].abs() > 1e-9].assign(tx_type="corporate_action")
         t = pd.concat([t[~ca_rows], ca_net], ignore_index=True)
-    t = t.sort_values(["trade_date", "quantity"], kind="stable").reset_index(drop=True)  # outflows first on a day
-    units, cost = defaultdict(float), defaultdict(float)
-    held = defaultdict(float)                                             # (key, account) → units
-    limbo = defaultdict(float)                                            # key → units sent out, not yet back in
-    ccy, bought, mixed = {}, set(), set()
+    return t.sort_values(["trade_date", "quantity"], kind="stable").reset_index(drop=True)  # outflows first on a day
 
-    # same-day share exchanges in one account (old key out, new key in, same number of shares)
+
+def _exchanges(t: pd.DataFrame) -> dict:
+    """Same-day share exchanges in one account (old line out, new line in, same number of shares):
+    {row of the inflow leg: old instrument, row of the outflow leg: None}."""
     ca = t[t["tx_type"] == "corporate_action"]
     exch = {}
     for (d, acc), g in ca.groupby(["trade_date", "account_id"]):
@@ -44,6 +40,41 @@ def _pools(tx: pd.DataFrame, target: dict = None, fx=None):
             if len(m):
                 exch[m.index[0]] = o.instrument_key
                 exch[o.Index] = None                                      # handled by its inflow leg
+    return exch
+
+
+def renames(tx: pd.DataFrame) -> dict:
+    """{old instrument: the instrument it was exchanged into}, following chains to the latest one."""
+    if tx is None or tx.empty:
+        return {}
+    t = _prepare(tx)
+    if t.empty:
+        return {}
+    out = {old: t.at[i, "instrument_key"] for i, old in _exchanges(t).items() if old is not None}
+    for k in list(out):
+        seen, n = {k}, out[k]
+        while n in out and n not in seen:
+            seen.add(n)
+            n = out[n]
+        out[k] = n
+    return out
+
+
+def _pools(tx: pd.DataFrame, target: dict = None, fx=None, external: dict = None):
+    """Per instrument: (units, cost, currency, bought) after all transactions, across all accounts.
+    target: {instrument: currency} to keep the cost in; fx(amount, from_ccy, to_ccy, date) → amount or None
+    converts a buy made in another currency at that day's rate. external: a dict to fill with
+    {instrument: units transferred in from outside your accounts} (no matching move out)."""
+    target = target or {}
+    t = _prepare(tx)
+    if t.empty:
+        return {}
+    units, cost = defaultdict(float), defaultdict(float)
+    held = defaultdict(float)                                             # (key, account) → units
+    limbo = defaultdict(float)                                            # key → units sent out, not yet back in
+    ccy, bought, mixed = {}, set(), set()
+
+    exch = _exchanges(t)
 
     for r in t.itertuples():
         k, q, acc = r.instrument_key, float(r.quantity), r.account_id
@@ -100,6 +131,8 @@ def _pools(tx: pd.DataFrame, target: dict = None, fx=None):
                         rest -= d
             else:                                                         # received for nothing
                 units[k] += q
+                if external is not None and r.tx_type == "transfer_in":
+                    external[k] = external.get(k, 0.0) + q
             held[(k, acc)] += q
         elif q < 0:                                                       # unpaired corporate action out
             q = abs(q)

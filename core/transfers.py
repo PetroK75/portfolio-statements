@@ -68,15 +68,16 @@ def _positions_net_of_moves(engine):
     return fill_missing_costs(drop_moved(db.current_positions(engine), tx), tx, fx=_historic_fx(tx))
 
 
-def _historic_fx(tx):
-    """fx(amount, from, to, date) at that day's Yahoo rate (via GBP); rates are fetched only if needed."""
+def _historic_fx(tx, extra=()):
+    """fx(amount, from, to, date) at that day's Yahoo rate (via GBP); rates are fetched only if needed.
+    extra: more currencies to convert into (e.g. the reporting currency)."""
     rates = {}
 
     def fx(amount, f, t, on):
         from core import prices
         from core.tax import to_gbp
         if not rates:
-            ccys = tuple(sorted(set(tx["currency"].dropna()) - {"GBP"}))
+            ccys = tuple(sorted((set(tx["currency"].dropna()) | set(extra)) - {"GBP"}))
             start = str(pd.to_datetime(tx["trade_date"]).min().date() - pd.Timedelta(days=10)) if len(tx) else "2017-01-01"
             try:
                 rates.update(prices.gbp_rates(ccys, start) or {"_": None})

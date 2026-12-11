@@ -82,6 +82,7 @@ start = min(oldest - pd.Timedelta(days=7), pd.Timestamp.today() - pd.Timedelta(d
 closes = prices.closes(mapped + prices.needed_fx(ccys, rep), start.strftime("%Y-%m-%d"))
 
 vp = value_positions(pos, tmap, ovr, rep, closes, qccy, option_marks=marks)
+vp_all = vp                                   # before the entity filter: IRR follows shares across all accounts
 vc = value_cash(cash, manual, rep, closes)
 
 # ---------- whose holdings: you, a company you own, or both consolidated ----------
@@ -436,15 +437,46 @@ with tabs[0]:
                     f"{r.ticker} ({r.earnings_date:%b %d})" for r in soon.sort_values("earnings_date").itertuples()))
 
 # ======================= POSITIONS =======================
+def _position_irr() -> pd.DataFrame:
+    """IRR per instrument, kept until the data, the prices or the reporting currency change."""
+    from core.position_irr import holding_returns
+    from core.transfers import _historic_fx
+    if vp_all is None or vp_all.empty:
+        return pd.DataFrame()
+    stmt_ccy = pos.drop_duplicates("instrument_key").set_index("instrument_key")["currency"].to_dict()
+    h = vp_all[~vp_all["instrument_key"].map(lambda k: bool(automap.option_parts(k)))]
+    h = (h.assign(currency=h["instrument_key"].map(stmt_ccy).fillna(h["currency"]))
+         .groupby(["instrument_key", "currency"], as_index=False).agg(quantity=("quantity", "sum"),
+                                                                      value_base=("value", "sum")))
+    h["value_local"] = [v / f if (f := fx_points(c, rep, closes)[0]) else None
+                        for v, c in zip(h["value_base"], h["currency"])]
+    key = (db.data_version(), id(eng), rep, dt.date.today(),
+           tuple((r.instrument_key, round(float(r.value_base or 0))) for r in h.itertuples()))
+    memo = st.session_state.get("_irr_memo")
+    if memo and memo[0] == key:
+        return memo[1]
+    tx = db.all_transactions(eng)
+    out = holding_returns(tx, h, rep, fx=_historic_fx(tx, extra=(rep,)), lots=db.read_table(eng, db.opening_lots))
+    st.session_state["_irr_memo"] = (key, out)
+    return out
+
+
 with tabs[1]:
     if df.empty:
         st.info("No liquid holdings in the selected accounts.")
     else:
-        view = df.sort_values("market_value", ascending=False)[[
+        try:
+            _irr = _position_irr()
+        except Exception as e:                # a return figure must never stop the page
+            st.caption(f"IRR not available: {e}")
+            _irr = pd.DataFrame()
+        dfp = df.merge(_irr, on="instrument_key", how="left") if not _irr.empty else df.assign(
+            since=None, total_return=None, irr_local=None, irr_base=None, irr_note=None)
+        view = dfp.sort_values("market_value", ascending=False)[[
             "account", "ticker", "name", "asset_class", "quantity", "quote_ccy", "price", "cost_basis",
             "market_value", "weight", "day_change_pct", "day_change", "day_fx", "mtd_pct_local", "mtd_pct",
-            "mtd_change", "mtd_fx", "unrealized_pl", "unrealized_pct", "from_52w_high", "price_source",
-            "price_as_of"]].copy()
+            "mtd_change", "mtd_fx", "unrealized_pl", "unrealized_pct", "since", "total_return", "irr_local",
+            "irr_base", "irr_note", "from_52w_high", "price_source", "price_as_of"]].copy()
         for c_ in ["market_value", "day_change", "day_fx", "mtd_change", "mtd_fx", "unrealized_pl"]:
             view[c_] = view[c_] / 1000
         money_cols = ["quantity", "market_value", "day_change", "day_fx", "mtd_change", "mtd_fx", "unrealized_pl"]
@@ -467,10 +499,25 @@ with tabs[1]:
                 "mtd_change": nk(f"MTD ({sym}k)"), "mtd_fx": nk(f"MTD FX ({sym}k)"),
                 "unrealized_pl": nk(f"P&L ({sym}k)"),
                 "unrealized_pct": st.column_config.NumberColumn("P&L %", format="percent"),
+                "since": st.column_config.DateColumn("Held since", format="D MMM YYYY",
+                                                     help="First purchase of the current holding."),
+                "total_return": st.column_config.NumberColumn(
+                    "Total return", format="percent",
+                    help="(Value today + sales + dividends) ÷ amount paid − 1, in the holding's own currency."),
+                "irr_local": st.column_config.NumberColumn(
+                    "IRR p.a. (local)", format="percent",
+                    help="Money-weighted annual return in the holding's own currency, from every purchase, sale "
+                         "and dividend of the current holding and today's value. Shown after a year."),
+                "irr_base": st.column_config.NumberColumn(
+                    f"IRR p.a. ({base})", format="percent",
+                    help=f"The same in {base}, each cash flow at its day's exchange rate: includes currency moves."),
+                "irr_note": "IRR note",
                 "from_52w_high": st.column_config.NumberColumn("vs 52w high", format="percent"),
                 "price_source": "Price source",
                 "price_as_of": st.column_config.DateColumn("Price date", format="DD MMM YYYY"),
             })
+        st.caption("IRR covers the whole holding across your accounts (moves between accounts, ticker changes and "
+                   "share exchanges are followed), so a holding split over two accounts shows the same IRR on both.")
         if SHOW:
             st.download_button("Download positions CSV", view.to_csv(index=False), "positions.csv", "text/csv")
 
