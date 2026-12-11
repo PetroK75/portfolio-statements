@@ -20,10 +20,9 @@ SYMBOLS = {"EUR": "€", "USD": "$", "GBP": "£"}
 sym = SYMBOLS.get(base, base + " ")
 
 eng = engine()
-pos = db.current_positions(eng)
 # holdings that later moved to another of your accounts (e.g. out of a closed account) aren't counted twice
-from core.transfers import drop_moved  # noqa: E402
-pos = drop_moved(pos, db.all_transactions(eng))
+from core.transfers import positions_net_of_moves  # noqa: E402
+pos = positions_net_of_moves(eng)
 cash = db.current_cash(eng)
 # payments to illiquid funds (private-equity feeders) are kept as illiquid holdings
 from core.payments import sync_private_funds  # noqa: E402
@@ -678,13 +677,9 @@ with tabs[4]:
             xs = [lo + (hi - lo) * i / 200 for i in range(201)]
             fig = go.Figure()
             for exp, grp in grp_u.groupby("expiry"):
-                ys = []
-                for x in xs:
-                    pay = 0.0
-                    for r in grp.itertuples():
-                        intr = max(x - r.strike, 0) if r.opt_type == "Call" else max(r.strike - x, 0)
-                        pay += intr * (r.units or 0) * (r.fx_to_base or 0)
-                    ys.append(pay / 1000)
+                legs = [(r.opt_type == "Call", float(r.strike), float(r.units or 0) * float(r.fx_to_base or 0))
+                        for r in grp.itertuples()]
+                ys = [sum((max(x - k, 0) if call else max(k - x, 0)) * w for call, k, w in legs) / 1000 for x in xs]
                 fig.add_trace(go.Scatter(x=[x / spot - 1 for x in xs], y=ys, mode="lines", name=f"{exp:%b %Y}"))
             fig.add_vline(x=0, line_dash="dot", annotation_text="today", annotation_position="top")
             fig.update_xaxes(title=f"{und} move from today", tickformat="+.0%")

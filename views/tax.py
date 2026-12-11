@@ -77,7 +77,14 @@ if not (tx.empty and lots.empty):
     if cc:
         ccys = tuple(sorted(set(ccys) | cc))
         rates = prices.gbp_rates(ccys, (first - pd.Timedelta(days=10)).strftime("%Y-%m-%d"))
-    rep = build(tx, pos, lots, wrappers, rates, commissions=comm)
+    # the calculation only changes when data does (db.data_version): keep the result until then
+    _key = (db.data_version(), id(eng), tuple(sorted(ccys)))
+    _memo = st.session_state.get("_tax_memo")
+    if _memo and _memo[0] == _key:
+        rep = _memo[1]
+    else:
+        rep = build(tx, pos, lots, wrappers, rates, commissions=comm)
+        st.session_state["_tax_memo"] = (_key, rep)
     years = tax_years(rep)
 
 st.title("Tax (UK)")

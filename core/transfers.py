@@ -57,3 +57,20 @@ def drop_moved(positions: pd.DataFrame, tx: pd.DataFrame) -> pd.DataFrame:
         return positions
     keep = [(a, k) not in moved for a, k in zip(positions["account_id"], positions["instrument_key"])]
     return positions[keep]
+
+
+def _positions_net_of_moves(engine):
+    """Current positions, without holdings that later moved to another of your accounts.
+    Kept in memory until something is written (see db._cached): the pairing is slow."""
+    from core import db
+    return drop_moved(db.current_positions(engine), db.all_transactions(engine))
+
+
+def positions_net_of_moves(engine):
+    from core import db
+    global _net_cached
+    try:
+        return _net_cached(engine)
+    except NameError:
+        _net_cached = db._cached(_positions_net_of_moves)
+        return _net_cached(engine)

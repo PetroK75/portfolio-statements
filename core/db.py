@@ -917,3 +917,71 @@ def save_label(engine: Engine, account_id: int, fingerprint: str, label: Optiona
         else:
             conn.execute(insert(tx_labels).values(account_id=account_id, fingerprint=fingerprint, label=label,
                                                   category=category))
+
+
+# --------------------------------------------------------------------------- #
+# Read cache: the database is far from the app (every query is a round trip), and Streamlit
+# re-runs a page on every click. Reads are kept in memory and dropped as soon as anything is
+# written (any INSERT/UPDATE/DELETE through SQLAlchemy), or after READ_CACHE_SECONDS anyway.
+# --------------------------------------------------------------------------- #
+import threading as _threading
+import time as _time
+
+from sqlalchemy import event as _event
+
+READ_CACHE_SECONDS = 600
+_cache: Dict[tuple, tuple] = {}
+_cache_lock = _threading.Lock()
+_version = [0]
+_WRITE_WORDS = ("INSERT", "UPDATE", "DELETE", "ALTER", "CREATE", "DROP", "TRUNCATE")
+
+
+def data_version() -> int:
+    """Goes up whenever something is written; lets callers skip work when nothing changed."""
+    return _version[0]
+
+
+def clear_read_cache() -> None:
+    with _cache_lock:
+        _cache.clear()
+        _version[0] += 1
+
+
+@_event.listens_for(Engine, "before_cursor_execute")
+def _note_writes(conn, cursor, statement, parameters, context, executemany):
+    if statement.lstrip()[:8].upper().startswith(_WRITE_WORDS):
+        conn.info["wrote"] = True
+        clear_read_cache()
+
+
+@_event.listens_for(Engine, "commit")
+def _after_commit(conn):
+    if conn.info.pop("wrote", False):
+        clear_read_cache()
+
+
+def _cached(fn):
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(engine, *args):
+        key = (fn.__name__, id(engine)) + tuple(getattr(a, "name", a) for a in args)
+        now = _time.monotonic()
+        with _cache_lock:
+            hit = _cache.get(key)
+        if hit and now - hit[0] < READ_CACHE_SECONDS and hit[2] == _version[0]:
+            v = hit[1]
+        else:
+            ver = _version[0]
+            v = fn(engine, *args)
+            with _cache_lock:
+                if ver == _version[0]:            # nothing was written while reading
+                    _cache[key] = (now, v, ver)
+        return v.copy() if isinstance(v, (pd.DataFrame, dict)) else v
+    wrapper.uncached = fn
+    return wrapper
+
+
+for _name in ("read_table", "current_positions", "current_cash", "all_transactions", "payments", "list_imports",
+              "accounts_overview", "account_wrappers", "owner_map"):
+    globals()[_name] = _cached(globals()[_name])

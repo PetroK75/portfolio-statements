@@ -225,10 +225,23 @@ def illiquid_payments(engine):
     return x, currency_of, convert
 
 
-def sync_private_funds(engine) -> list:
+_synced = {"version": None, "items": []}
+
+
+def sync_private_funds(engine, force: bool = False) -> list:
     """Bring the illiquid holdings on Other holdings in line with the payments.
     Payments in another currency than the fund's are converted at that day's rate.
-    Funds with a mark on the Private funds page are then valued from it."""
+    Funds with a mark on the Private funds page are then valued from it.
+    Skipped when nothing has been written since the last run (see db.data_version)."""
+    from core import db
+    if not force and _synced["version"] is not None and _synced["version"] == db.data_version():
+        return _synced["items"]
+    items = _sync_private_funds(engine)
+    _synced.update(version=db.data_version(), items=items)
+    return items
+
+
+def _sync_private_funds(engine) -> list:
     from core import db
     x, currency_of, convert = illiquid_payments(engine)
     if x.empty:
