@@ -7,7 +7,8 @@ import pandas as pd
 import streamlit as st
 
 from core import db, prices
-from core.payments import COMMISSION, with_defaults
+from core.payments import COMMISSION, payments_with_defaults
+from core.ui import amt, mask_frame, mask_note, shown
 from core.state import engine
 from core.tax_report import (BUCKETS, build, buckets_pivot, disposals_table, matching_table, pool_table,
                               proceeds_table, tax_years, workbook, year_buckets, year_end)
@@ -21,11 +22,15 @@ PL = ("gain/loss £", "gbp", "£", "GBP")
 
 
 def gbp(x: float) -> str:
-    return f"£{x:,.0f}" if x >= 0 else f"−£{abs(x):,.0f}"
+    return amt(f"£{x:,.0f}" if x >= 0 else f"−£{abs(x):,.0f}")
 
 
 QTY = ("quantity", "pool quantity")
 RENAME = {"amount_ccy": "amount (ccy)", "fx": "rate GBP/ccy", "gbp": "£"}
+
+
+def _num(s) -> bool:
+    return pd.api.types.is_numeric_dtype(s)
 
 
 def rows_height(n: int) -> int:
@@ -44,13 +49,15 @@ def show(df: pd.DataFrame, height: int = None):
     if df is None or df.empty:
         return
     df = df.rename(columns=RENAME)
+    if not shown():                 # amounts and quantities hidden; rates and per-share prices stay
+        df = mask_frame(df, keep=[c for c in df.columns if c in RATES])
     money = [c for c in df.columns if c in MONEY]
     rates = [c for c in df.columns if c in RATES]
     qty = [c for c in df.columns if c in QTY]
     pl = [c for c in df.columns if c in PL]
-    sty = df.style.format({**{c: "{:,.2f}" for c in money}, **{c: "{:.6f}" for c in rates},
-                           **{c: _qty for c in qty}}, na_rep="")
-    if pl:
+    sty = df.style.format({**{c: "{:,.2f}" for c in money if _num(df[c])}, **{c: "{:.6f}" for c in rates},
+                           **{c: _qty for c in qty if _num(df[c])}}, na_rep="")
+    if pl and shown():
         sty = sty.map(lambda v: f"color: {GREEN}" if isinstance(v, (int, float)) and v > 0
                       else (f"color: {RED}" if isinstance(v, (int, float)) and v < 0 else ""), subset=pl)
     st.dataframe(sty, hide_index=True, width="stretch", height=height or min(rows_height(len(df)), 420))
@@ -71,7 +78,7 @@ if not (tx.empty and lots.empty):
     if not lots.empty:
         first = min(first, pd.to_datetime(lots["lot_date"]).min())
     rates = prices.gbp_rates(ccys, (first - pd.Timedelta(days=10)).strftime("%Y-%m-%d")) if ccys else {}
-    pays = with_defaults(db.payments(eng))
+    pays = payments_with_defaults(eng)
     comm = pays[pays["category"] == COMMISSION] if not pays.empty else pays
     cc = set(comm["currency"].dropna()) - {"GBP"} - set(ccys) if not comm.empty else set()
     if cc:
@@ -95,7 +102,7 @@ if rep is None or not years:
 else:
     if rep.notes:
         with st.expander(f"⚠️  Things to check ({len(rep.notes)})"):
-            st.markdown("\n".join(f"- {n}" for n in rep.notes))
+            st.markdown("\n".join(f"- {mask_note(n)}" for n in rep.notes))
 
     # ------------------------------------------------------------- 1. all years
     st.subheader("All tax years")
@@ -103,8 +110,11 @@ else:
     pv.columns = ["section", "bucket"] + list(pv.columns[2:])
     ycols = [c for c in pv.columns if c not in ("section", "bucket")]
     pv.loc[pv["section"].duplicated(), "section"] = ""          # show each section name once
+    if not shown():
+        pv = mask_frame(pv, ycols)
     bold = {"Net gain / loss for the year", "Net chargeable gain (before annual exempt amount)"}
-    sty = (pv.style.format({c: (lambda v: "–" if abs(v) < 0.005 else (f"{v:,.0f}" if v >= 0 else f"({abs(v):,.0f})"))
+    sty = (pv.style.format({c: (lambda v: v if isinstance(v, str) else
+                                ("–" if abs(v) < 0.005 else (f"{v:,.0f}" if v >= 0 else f"({abs(v):,.0f})")))
                             for c in ycols})
            .map(lambda v: f"color: {RED}" if isinstance(v, (int, float)) and v < -0.005 else "", subset=ycols)
            .apply(lambda r: ["font-weight: 700" if r["bucket"] in bold else "" for _ in r], axis=1))
@@ -121,9 +131,10 @@ else:
         st.subheader("Tax year")
         year = st.pills("Tax year", list(reversed(years)), default=years[-1], selection_mode="single",
                         label_visibility="collapsed") or years[-1]
-    h2.download_button(f"⬇  Excel workings {year}", workbook(rep, year), file_name=f"tax_{year.replace('/', '-')}.xlsx",
-                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary",
-                       width="stretch")
+    if shown():
+        h2.download_button(f"⬇  Excel workings {year}", workbook(rep, year), file_name=f"tax_{year.replace('/', '-')}.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary",
+                           width="stretch")
     b = year_buckets(rep, year)
     with st.container(border=True):
         a1, a2, a3, a4 = st.columns(4)

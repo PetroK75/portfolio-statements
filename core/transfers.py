@@ -11,6 +11,7 @@ and the old account's holding should no longer be counted.
 """
 from __future__ import annotations
 
+from collections import defaultdict
 from typing import Set, Tuple
 
 import pandas as pd
@@ -24,27 +25,34 @@ def pair_transfers(tx: pd.DataFrame, positions: pd.DataFrame) -> Tuple[Set, Set,
     xin = tx[(tx["tx_type"] == "transfer_in") & tx["instrument_key"].notna()]
     xout = tx[(tx["tx_type"] == "transfer_out") & tx["instrument_key"].notna()]
     paired_in, paired_out, moved = set(), set(), set()
-    for i in xin.itertuples():
-        for o in xout.itertuples():
-            if o.Index in paired_out or o.instrument_key != i.instrument_key or o.account_id == i.account_id:
+    outs = defaultdict(list)                     # security → [(row, account, quantity, date)] in table order
+    for idx, k, a, q, d in zip(xout.index, xout["instrument_key"], xout["account_id"], xout["quantity"],
+                               pd.to_datetime(xout["trade_date"])):
+        outs[k].append((idx, a, abs(q or 0), d))
+    ins = list(zip(xin.index, xin["instrument_key"], xin["account_id"],
+                   [abs(q or 0) for q in xin["quantity"]], pd.to_datetime(xin["trade_date"])))
+    for idx, k, a, q, d in ins:
+        for o_idx, o_acc, o_q, o_d in outs.get(k, ()):
+            if o_idx in paired_out or o_acc == a:
                 continue
-            if abs(abs(o.quantity or 0) - abs(i.quantity or 0)) < 1e-6 and \
-                    abs((pd.Timestamp(o.trade_date) - pd.Timestamp(i.trade_date)).days) <= 7:
-                paired_in.add(i.Index)
-                paired_out.add(o.Index)
+            if abs(o_q - q) < 1e-6 and abs((o_d - d).days) <= 7:
+                paired_in.add(idx)
+                paired_out.add(o_idx)
                 break
-    if positions is not None and not positions.empty:
-        for i in xin.itertuples():
-            if i.Index in paired_in:
+    if positions is not None and not positions.empty and any(idx not in paired_in for idx, *_ in ins):
+        held = defaultdict(list)                 # security → [(account, quantity, statement date)] in table order
+        for k, a, q, d in zip(positions["instrument_key"], positions["account_id"], positions["quantity"],
+                              pd.to_datetime(positions["as_of"])):
+            held[k].append((a, q, d))
+        for idx, k, a, q, d in ins:
+            if idx in paired_in:
                 continue
-            m = positions[(positions["instrument_key"] == i.instrument_key)
-                          & (positions["account_id"] != i.account_id)
-                          & ((positions["quantity"] - abs(i.quantity or 0)).abs() < 1e-6)
-                          & (pd.to_datetime(positions["as_of"]) >= pd.Timestamp(i.trade_date))]
-            m = m[[(a, k) not in moved for a, k in zip(m["account_id"], m["instrument_key"])]]
-            if not m.empty:
-                paired_in.add(i.Index)
-                moved.add((int(m.iloc[0]["account_id"]), i.instrument_key))
+            for p_acc, p_q, p_d in held.get(k, ()):
+                if p_acc != a and p_q is not None and abs(p_q - q) < 1e-6 and p_d >= d \
+                        and (p_acc, k) not in moved:
+                    paired_in.add(idx)
+                    moved.add((int(p_acc), k))
+                    break
     return paired_in, paired_out, moved
 
 
@@ -68,6 +76,27 @@ def _positions_net_of_moves(engine):
     return fill_missing_costs(drop_moved(db.current_positions(engine), tx), tx, fx=_historic_fx(tx))
 
 
+FX_START = "2010-01-01"
+
+
+def fx_rate_args(tx, extra=()):
+    """(currencies, start) for prices.gbp_rates: every currency traded plus the reporting currencies, from a
+    fixed early date, so all callers share one download."""
+    from core.state import REPORTING_CURRENCIES
+    ccys = set(tx["currency"].dropna()) if tx is not None and len(tx) else set()
+    start = FX_START
+    if tx is not None and len(tx):
+        first = pd.to_datetime(tx["trade_date"]).min() - pd.Timedelta(days=10)
+        start = min(start, str(first.date()))
+    return tuple(sorted((ccys | set(REPORTING_CURRENCIES) | set(extra)) - {"GBP"})), start
+
+
+def warm_fx(engine) -> None:
+    """Download the exchange rates the cost tracing and IRR need (cached), e.g. while other data loads."""
+    from core import db, prices
+    prices.gbp_rates(*fx_rate_args(db.all_transactions(engine)))
+
+
 def _historic_fx(tx, extra=()):
     """fx(amount, from, to, date) at that day's Yahoo rate (via GBP); rates are fetched only if needed.
     extra: more currencies to convert into (e.g. the reporting currency)."""
@@ -77,8 +106,7 @@ def _historic_fx(tx, extra=()):
         from core import prices
         from core.tax import to_gbp
         if not rates:
-            ccys = tuple(sorted((set(tx["currency"].dropna()) | set(extra)) - {"GBP"}))
-            start = str(pd.to_datetime(tx["trade_date"]).min().date() - pd.Timedelta(days=10)) if len(tx) else "2017-01-01"
+            ccys, start = fx_rate_args(tx, extra)
             try:
                 rates.update(prices.gbp_rates(ccys, start) or {"_": None})
             except Exception:

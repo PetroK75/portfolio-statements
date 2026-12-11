@@ -74,8 +74,10 @@ def _trend(day: float, mtd: Optional[float], typical: float) -> str:
 def _news(queries: List[str], n: int = 2) -> str:
     """Up to n distinct headlines across the queries, as a markdown sentence with links."""
     seen, picks = set(), []
+    from core.bg import pmap
+    found = dict(zip(queries, pmap(lambda q: fetch_headlines(q, n=4), queries)))
     for q in queries:
-        for h in fetch_headlines(q, n=4):
+        for h in found[q]:
             key = h["title"].lower()[:60]
             if key in seen or not h.get("title"):
                 continue
@@ -308,8 +310,10 @@ def wire_summaries(as_of_hour: str, n: int = 5, max_age_hours: int = 30, per_sou
     """The n most market-relevant recent stories across outlets: one per story, at most per_source per outlet."""
     now = dt.datetime.now(dt.timezone.utc)
     cands = []
-    for source, url in WIRE_FEEDS:
-        for it in _feed(url):
+    from core.bg import pmap
+    feeds = pmap(lambda su: _feed(su[1]), WIRE_FEEDS)
+    for (source, url), items in zip(WIRE_FEEDS, feeds):
+        for it in items:
             if not it["title"] or not it["when"]:
                 continue
             age_h = (now - it["when"]).total_seconds() / 3600

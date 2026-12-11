@@ -12,7 +12,7 @@ import streamlit as st
 from core import batch, db
 from core.parsers import SUPPORTED, detect
 from core.state import engine
-from core.ui import EDIT_MONEY, table
+from core.ui import amount_editor, EDIT_MONEY, table
 
 st.title("Import statement")
 st.caption("Statements are parsed by local code in this app. Nothing is sent to an external service.")
@@ -90,11 +90,11 @@ def lots_section(up):
     st.caption("Each lot is matched to a transferred-in security by name (and your notes). Check the matches, "
                "change any that are wrong, then save.")
     labels = {k: f"{v}" for k, v in cands.items()}
-    ed = st.data_editor(rows, hide_index=True, width="stretch", key="lots_import",
+    ed = amount_editor(rows, ["gbp_cost", "cost_ccy", "quantity"], hide_index=True, width="stretch", key="lots_import",
                         column_config={"instrument_key": st.column_config.SelectboxColumn(
                             "security", options=list(labels), format_func=lambda k: str(labels.get(k, k)))},
                         disabled=["lot_date", "gbp_cost", "currency", "cost_ccy", "basis", "description"])
-    if st.button("Save opening lots", type="primary"):
+    if ed is not None and st.button("Save opening lots", type="primary"):
         existing = db.read_table(engine(), db.opening_lots)
         if not existing.empty:   # a re-imported file replaces lots with the same description
             existing = existing[~existing["description"].isin(set(ed["description"]))]
@@ -148,7 +148,7 @@ else:
             "comments → labels": it["pv"].get("notes_to_labels", 0),
             "overlaps": "; ".join(it["overlaps"]) or "–",
         } for it in items])
-        table(summary, whole=("new", "duplicates", "comments → labels"))
+        table(summary, whole=("new", "duplicates", "comments → labels"), keep=("new", "duplicates", "comments → labels"))
         st.caption("Duplicates (rows already saved, or in an earlier file of this batch) are skipped. Overlapping "
                    "periods are fine: each transaction is matched on its content and saved once. Files of the same "
                    "HL account are merged into one.")

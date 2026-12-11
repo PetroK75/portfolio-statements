@@ -293,7 +293,38 @@ def _add_missing_columns(engine: Engine) -> None:
 MIGRATIONS = 2
 
 
+def _pg_schema_current(engine: Engine) -> bool:
+    """One query instead of dozens: every table and column exists, optional columns are optional and
+    row level security is on. When anything differs, init_schema does the full (slow) check and fixes it."""
+    q = text("""select c.table_name, c.column_name, c.is_nullable, cl.relrowsecurity
+                from information_schema.columns c
+                join pg_class cl on cl.relname = c.table_name and cl.relnamespace = 'public'::regnamespace
+                where c.table_schema = 'public'""")
+    with engine.connect() as conn:
+        rows = conn.execute(q).all()
+    cols, rls = {}, {}
+    for t, col, nullable, secured in rows:
+        cols.setdefault(t, {})[col] = nullable == "YES"
+        rls[t] = bool(secured)
+    for t in metadata.sorted_tables:
+        have = cols.get(t.name)
+        if have is None or not rls.get(t.name):
+            print(f"[db] schema check: table {t.name} missing or not secured, running the full check")
+            return False
+        for c in t.columns:
+            if c.name not in have or (c.nullable and not c.primary_key and not have[c.name]):
+                print(f"[db] schema check: column {t.name}.{c.name} differs, running the full check")
+                return False
+    return True
+
+
 def init_schema(engine: Engine) -> None:
+    if engine.dialect.name == "postgresql":
+        try:
+            if _pg_schema_current(engine):
+                return
+        except Exception as e:  # noqa: BLE001 - the full check below is always safe
+            print(f"[db] quick schema check failed ({type(e).__name__}), running the full check")
     metadata.create_all(engine)
     _add_missing_columns(engine)
     if engine.dialect.name == "postgresql":
@@ -924,12 +955,13 @@ def save_label(engine: Engine, account_id: int, fingerprint: str, label: Optiona
 # re-runs a page on every click. Reads are kept in memory and dropped as soon as anything is
 # written (any INSERT/UPDATE/DELETE through SQLAlchemy), or after READ_CACHE_SECONDS anyway.
 # --------------------------------------------------------------------------- #
+import re as _re
 import threading as _threading
 import time as _time
 
 from sqlalchemy import event as _event
 
-READ_CACHE_SECONDS = 600
+READ_CACHE_SECONDS = 6 * 3600
 _cache: Dict[tuple, tuple] = {}
 _cache_lock = _threading.Lock()
 _version = [0]
@@ -947,9 +979,13 @@ def clear_read_cache() -> None:
         _version[0] += 1
 
 
+# writes to these tables don't change anything the read cache holds (company data is read separately)
+_NO_CLEAR = _re.compile(r'^\s*(insert\s+into|update|delete\s+from)\s+"?(public"?\.)?"?market_cache\b', _re.I)
+
+
 @_event.listens_for(Engine, "before_cursor_execute")
 def _note_writes(conn, cursor, statement, parameters, context, executemany):
-    if statement.lstrip()[:8].upper().startswith(_WRITE_WORDS):
+    if statement.lstrip()[:8].upper().startswith(_WRITE_WORDS) and not _NO_CLEAR.match(statement):
         conn.info["wrote"] = True
         clear_read_cache()
 
@@ -985,3 +1021,22 @@ def _cached(fn):
 for _name in ("read_table", "current_positions", "current_cash", "all_transactions", "payments", "list_imports",
               "accounts_overview", "account_wrappers", "owner_map"):
     globals()[_name] = _cached(globals()[_name])
+
+
+def prefetch(engine: Engine) -> None:
+    """Fill the read cache with what most pages need, several queries at a time: each query is a round trip
+    to the database, so one after another they add up on the first load. Errors are left for the page to show."""
+    from core.bg import pmap
+    from core.transfers import warm_fx
+    readers = [current_positions, current_cash, payments, list_imports, accounts_overview, account_wrappers, owner_map,
+               warm_fx]                          # warm_fx reads the transactions, then fetches exchange rates
+    jobs = [lambda f=f: f(engine) for f in readers]
+    jobs += [lambda t=t: read_table(engine, t)
+             for t in (manual_items, manual_flows, ticker_map, overrides, opening_lots, fund_settings, fund_gains)]
+
+    def run(job):
+        try:
+            job()
+        except Exception:  # noqa: BLE001
+            pass
+    pmap(run, jobs, workers=8)

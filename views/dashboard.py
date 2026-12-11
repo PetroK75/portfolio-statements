@@ -20,6 +20,11 @@ SYMBOLS = {"EUR": "€", "USD": "$", "GBP": "£"}
 sym = SYMBOLS.get(base, base + " ")
 
 eng = engine()
+# the market commentary (news + market snapshot) takes seconds to fetch: start it now, show it at the end
+from core.bg import Background  # noqa: E402
+from core.commentary import hour_key, wire_summaries, written_commentary  # noqa: E402
+_hk = hour_key()
+_commentary = Background(lambda: (market.fetch_market_snapshot(), wire_summaries(_hk), written_commentary(_hk)))
 # holdings that later moved to another of your accounts (e.g. out of a closed account) aren't counted twice
 from core.transfers import positions_net_of_moves  # noqa: E402
 pos = positions_net_of_moves(eng)
@@ -54,7 +59,7 @@ for k in sorted(held):
         c = tick_of.get(k) if prices.is_option_symbol(tick_of.get(k)) else None
         spx, d = stmt_px.get(k, (None, None))
         opt_specs.append((k, und, exp.isoformat(), strike, pc, c, spx, d))
-marks = prices.option_marks(tuple(opt_specs)) if opt_specs else {}
+_marks = Background(prices.option_marks, tuple(opt_specs)) if opt_specs else None
 # UK gilts (not on Yahoo): HL's public gilt prices, matched by coupon and maturity, unless you mapped a ticker
 from core import gilts  # noqa: E402
 gilt_held = {}
@@ -63,16 +68,18 @@ if not pos.empty:
         gid = gilts.gilt_id(f"{r.instrument_key} {r.symbol}")
         if gid and not tick_of.get(r.instrument_key):
             gilt_held[r.instrument_key] = gid
+mapped = tuple(sorted({t for k, t in tick_of.items() if k in held and t != automap.NO_PRICE
+                       and not prices.is_option_symbol(t) and not automap.option_parts(k)}))
+_qccy = Background(prices.quote_currencies, mapped) if mapped else None
+gp = prices.gilt_prices() if gilt_held else {}      # meanwhile option prices and currencies are fetched
+marks = _marks.result() if _marks else {}
 if gilt_held:
-    gp = prices.gilt_prices()
     for k, gid in gilt_held.items():
         g = gp.get(gid)
         if g:
             marks[k] = {"price": g["price"] / 100.0, "prev": None, "basis": "HL gilt price (clean, 15-min delayed)",
                         "as_of": pd.Timestamp.today().date(), "source": "HL gilt price", "inputs": {}}
-mapped = tuple(sorted({t for k, t in tick_of.items() if k in held and t != automap.NO_PRICE
-                       and not prices.is_option_symbol(t) and not automap.option_parts(k)}))
-qccy = prices.quote_currencies(mapped) if mapped else {}
+qccy = _qccy.result() if _qccy else {}
 ccys = set(pos.get("currency", [])) | set(cash.get("currency", [])) | set(manual.get("currency", []))
 ccys |= set(ovr["currency"].dropna()) if not ovr.empty and "currency" in ovr else set()
 ccys |= {("GBP" if c == "GBp" else c) for c in qccy.values() if c}
@@ -113,8 +120,8 @@ with st.spinner("Loading company data…"):
 df_all = dashframe.build(vp, vc, md, marks, set(gilt_held))
 
 # illiquid holdings: values from Other holdings, paid in / distributions from payments and manual entries
-from core.payments import ILLIQUID, flows_as_payments, with_defaults  # noqa: E402
-_pay = with_defaults(db.payments(eng))
+from core.payments import ILLIQUID, flows_as_payments, payments_with_defaults  # noqa: E402
+_pay = payments_with_defaults(eng)
 _ill = _pay[_pay["category"] == ILLIQUID][["label", "currency", "amount"]] if not _pay.empty else pd.DataFrame()
 _fl = flows_as_payments(db.read_table(eng, db.manual_flows))
 _flows = pd.concat([x for x in (_ill, _fl[["label", "currency", "amount"]] if not _fl.empty else None)
@@ -208,9 +215,11 @@ def market_drivers(mk, n=3):
                              + (f", {x['mtd'] * 100:+.1f}% MTD" if x.get("mtd") is not None else "") for nm, x in ds)
         scored.append((score, label, desc, query))
     bullets = []
-    for score, label, desc, query in sorted(scored, reverse=True)[:n]:
+    top = sorted(scored, reverse=True)[:n]
+    from core.bg import pmap
+    heads = pmap(market.fetch_headlines, [q for *_, q in top])
+    for (score, label, desc, query), h in zip(top, heads):
         b = f"- **{label}** — {_md_escape(desc)}."
-        h = market.fetch_headlines(query)
         if h:
             b += f" *[{_md_escape(h[0]['title'])}]({h[0]['link']})* ({_md_escape(h[0]['source'])})"
         bullets.append(b)
@@ -840,7 +849,7 @@ with tabs[6]:
     shown = by_bank.rename(columns={"day_change": "today"})
     if not SHOW:
         shown = mask_cols(shown, ["value", "today"])
-    table(shown, whole=("value", "today", "days since") if SHOW else ("days since",), pct=("share",),
+    table(shown, whole=("value", "today", "days since") if SHOW else ("days since",), pct=("share",), keep=("days since",),
           pl=("today",) if SHOW else (),
           column_config={"latest statement": st.column_config.DateColumn(format="DD MMM YYYY"),
                          "last transaction": st.column_config.DateColumn(format="DD MMM YYYY")})
@@ -880,12 +889,14 @@ with nw_tab:
     if not df.empty:
         with st.container(border=True):
             st.markdown("##### Market commentary")
-            from core.commentary import hour_key, wire_summaries, wires_markdown, written_commentary  # noqa: E402
-            hk = hour_key()
+            from core.commentary import wires_markdown  # noqa: E402
+            hk = _hk
             with st.spinner("Writing market commentary…"):
-                narrative, nsrc, nerr = written_commentary(hk)
-            mk_ = market.fetch_market_snapshot()
-            wires = wire_summaries(hk)
+                try:
+                    mk_, wires, (narrative, nsrc, nerr) = _commentary.result()
+                except Exception:                   # fetch again here, where any error shows as before
+                    mk_, wires, (narrative, nsrc, nerr) = (market.fetch_market_snapshot(), wire_summaries(hk),
+                                                           written_commentary(hk))
             if wires:
                 st.markdown(f"**From the wires** · as at {hk[-5:]} UK time\n\n" + wires_markdown(wires))
             if narrative:

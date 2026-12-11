@@ -22,9 +22,10 @@ def editor(engine, key: str, only_ids: Optional[set] = None) -> None:
     mk["valued_on"] = pd.to_datetime(mk["valued_on"]).dt.date
     mk["mark_value"] = [marks.value(c, m_, v) for c, m_, v in zip(mk["cost_basis"], mk["mark"], mk["value"])]
     ccys = sorted(set(marks.CURRENCIES) | set(mk["currency"].dropna()))
-    med = st.data_editor(
+    from core.ui import amount_editor
+    med = amount_editor(
         mk[["id", "holder", "label", "tax_scheme", "currency", "cost_basis", "mark", "mark_value", "valued_on"]],
-        hide_index=True, width="stretch", key=key,
+        ["cost_basis", "mark_value"], hide_index=True, width="stretch", key=key,
         disabled=["id", "holder", "label", "tax_scheme", "cost_basis"],
         column_order=["holder", "label", "tax_scheme", "currency", "cost_basis", "mark", "mark_value", "valued_on"],
         column_config={
@@ -40,7 +41,7 @@ def editor(engine, key: str, only_ids: Optional[set] = None) -> None:
             "valued_on": st.column_config.DateColumn("mark date", format="DD MMM YYYY",
                                                      help="Left unchanged, a new mark or value is dated today"),
         })
-    if st.button("Save marks", type="primary", key=key + "_save"):
+    if med is not None and st.button("Save marks", type="primary", key=key + "_save"):
         before = mk.set_index("id")
         n_ = 0
         for r in med.to_dict("records"):

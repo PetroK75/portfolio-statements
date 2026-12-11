@@ -83,15 +83,19 @@ def merge_latest(daily: pd.DataFrame, intraday: pd.DataFrame, official=None) -> 
     return out.sort_index()
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
+@st.cache_data(ttl=7 * 86400, show_spinner=False)
 def quote_currencies(tickers: Tuple[str, ...]) -> Dict[str, str]:
     import yfinance as yf
-    out = {}
-    for t in tickers:
+    from core.bg import pmap
+
+    def one(t):
         try:
-            out[t] = yf.Ticker(t).fast_info["currency"]
+            return yf.Ticker(t).fast_info["currency"]
         except Exception:
-            out[t] = None
+            return None
+    out = dict(zip(tickers, pmap(one, tickers)))
+    if tickers and sum(v is None for v in out.values()) > len(tickers) / 2:
+        quote_currencies.clear()           # throttled: don't keep a mostly empty answer for a week
     return out
 
 
@@ -253,7 +257,7 @@ def yahoo_market():
     return Market(spot=spot, chain=chain, rate=rate, vix=vix, close_on=close_on)
 
 
-@st.cache_data(ttl=60, show_spinner="Pricing options…")
+@st.cache_data(ttl=900, show_spinner="Pricing options…")
 def option_marks(specs: Tuple[tuple, ...]) -> Dict[str, dict]:
     """specs: (instrument_key, underlying, expiry ISO, strike, 'C'|'P', contract code or None
     [, statement price per unit, statement date ISO]).

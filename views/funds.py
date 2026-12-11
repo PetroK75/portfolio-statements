@@ -9,7 +9,7 @@ from core import funds, prices
 from core.payments import illiquid_holdings, illiquid_payments, sync_private_funds
 from core.portfolio import fx_points
 from core.state import engine, reporting_currency
-from core.ui import table
+from core.ui import amount_editor, amt, table
 
 rep = reporting_currency()
 st.title("Private funds")
@@ -39,8 +39,9 @@ one = f["currency"].iloc[0] if len(ccys) == 1 else None
 c = st.columns(5)
 for col_, (label, key) in zip(c, [("Commitment", "commitment"), ("Paid in", "paid_in"), ("Still to pay", "outstanding"),
                                   ("Net value", "net_value"), ("Gain / loss", "gain")]):
-    native = f"{one} {f[key].fillna(0).sum():,.0f}" if one else None
-    col_.metric(label, native or f"{rep} {tot(key):,.0f}", f"{rep} {tot(key):,.0f}" if native else None, delta_color="off")
+    native = amt(f"{one} {f[key].fillna(0).sum():,.0f}") if one else None
+    col_.metric(label, native or amt(f"{rep} {tot(key):,.0f}"), amt(f"{rep} {tot(key):,.0f}") if native else None,
+                delta_color="off")
 unmarked = f[~f["marked"]]
 if len(unmarked):
     st.caption(f"{len(unmarked)} fund(s) without a commitment and mark are valued at cost: "
@@ -53,8 +54,9 @@ grid = f[["fund_key", "label", "fund", "currency", "commitment", "paid_in", "out
 grid["unfunded_manager"] = grid["fund_key"].map(lambda k: sets.get(k, {}).get("unfunded_override"))
 grid["mark_date"] = pd.to_datetime(grid["mark_date"]).dt.date
 num = lambda label, fmt="%,.2f", **kw: st.column_config.NumberColumn(label, format=fmt, **kw)  # noqa: E731
-ed = st.data_editor(
-    grid, hide_index=True, width="stretch", key="funds_ed",
+ed = amount_editor(
+    grid, ["commitment", "paid_in", "outstanding_statements", "unfunded_manager", "outstanding", "value", "net_value",
+           "cost", "gain", "capital_back", "gains_received"], hide_index=True, width="stretch", key="funds_ed",
     disabled=["fund_key", "label", "currency", "paid_in", "outstanding_statements", "outstanding", "value",
               "net_value", "cost", "gain", "capital_back", "gains_received"],
     column_order=["label", "fund", "currency", "commitment", "paid_in", "outstanding_statements", "unfunded_manager",
@@ -73,7 +75,7 @@ ed = st.data_editor(
         "cost": num("Cost (paid in − capital back)"), "gain": num("Gain / loss"),
         "capital_back": num("Capital back"), "gains_received": num("Gains received"),
     })
-if st.button("Save", type="primary"):
+if ed is not None and st.button("Save", type="primary"):
     n = 0
     clean = lambda v: None if v is None or (isinstance(v, float) and pd.isna(v)) else v  # noqa: E731
     for r in ed.to_dict("records"):
@@ -98,17 +100,18 @@ with st.expander(f"Payments per fund ({len(pays)})"):
     pick = st.selectbox("Fund", list(f["fund_key"]), format_func=lambda k: f.set_index("fund_key").loc[k, "fund"])
     pv = pays[pays["fund_key"] == pick].copy()
     pv["gain"] = pv["kind"] == "gain"
-    edp = st.data_editor(
-        pv[["date", "currency", "amount", "amount_fund_ccy", "kind", "source", "gain"]], hide_index=True,
+    edp = amount_editor(
+        pv[["date", "currency", "amount", "amount_fund_ccy", "kind", "source", "gain"]], ["amount", "amount_fund_ccy"],
+        hide_index=True,
         width="stretch", key=f"pays_{pick}",
         disabled=["date", "currency", "amount", "amount_fund_ccy", "kind", "source"],
         column_config={"amount": num("Amount"), "amount_fund_ccy": num("In fund currency"),
                        "date": st.column_config.DateColumn(format="DD MMM YYYY"),
                        "gain": st.column_config.CheckboxColumn("Gain", help="Distributions only")})
     if st.button("Save gains"):
-        for r in edp.to_dict("records"):
-            if r["amount"] > 0:
-                funds.set_gain(eng, pick, r["date"], r["amount"], bool(r["gain"]))
+        for r, amount in zip(edp.to_dict("records"), pv["amount"]):      # amounts from the data, never the grid
+            if amount > 0:
+                funds.set_gain(eng, pick, r["date"], amount, bool(r["gain"]))
         sync_private_funds(eng)
         st.rerun()
     table(pv[["date", "kind", "amount_fund_ccy"]].groupby("kind", as_index=False)["amount_fund_ccy"].sum()

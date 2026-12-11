@@ -28,11 +28,24 @@ require_password()
 with st.sidebar:
     st.session_state.setdefault("ccy", "EUR")
     st.selectbox("Reporting currency", REPORTING_CURRENCIES, key="ccy")
+    _shown = st.session_state.get("show_amounts", False)
+    if st.button("🙈 Hide amounts" if _shown else "👁  Show amounts", width="stretch",
+                 help="Amounts are hidden when the app opens, on every page. Percentages are always shown."):
+        st.session_state.show_amounts = not _shown
+        st.rerun()
     if st.button("Refresh prices"):
         st.cache_data.clear()
     if st.button("Lock"):
         st.session_state.clear()
         st.rerun()
+
+# read what most pages need in parallel while the page starts (does nothing once it's cached)
+try:
+    from core import db as _db
+    from core.state import engine as _engine
+    _db.prefetch(_engine())
+except Exception:  # noqa: BLE001 - the page shows any database problem itself
+    pass
 
 pg = st.navigation({
     "Portfolio": [

@@ -8,6 +8,7 @@ import streamlit as st
 from core import db, prices
 from core.parsers.saxo import suggest_yahoo
 from core.state import engine
+from core.ui import amount_editor
 
 st.title("Mapping, overrides & notes")
 eng = engine()
@@ -98,8 +99,8 @@ if ovr.empty:
 keys = sorted(set(instruments.instrument_key)) or [""]
 ovr_view = ovr[["id", "account_id", "instrument_key", "field", "value", "currency", "reason", "active"]].copy()
 ovr_view["active"] = ovr_view["active"].astype(bool) if len(ovr_view) else ovr_view["active"]
-ovr_edit = st.data_editor(
-    ovr_view, num_rows="dynamic", hide_index=True, width="stretch", key="ovr_editor",
+ovr_edit = amount_editor(
+    ovr_view, ["value"], num_rows="dynamic", hide_index=True, width="stretch", key="ovr_editor",
     disabled=["id"],
     column_config={
         "instrument_key": st.column_config.SelectboxColumn(options=keys, required=True),
@@ -110,7 +111,7 @@ ovr_edit = st.data_editor(
         "active": st.column_config.CheckboxColumn(default=True),
     },
 )
-if st.button("Save overrides"):
+if ovr_edit is not None and st.button("Save overrides"):
     df = ovr_edit.copy()
     df["field"] = df["field"].fillna("cost_basis")
     df["active"] = df["active"].fillna(True).astype(bool)

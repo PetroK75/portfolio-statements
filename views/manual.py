@@ -10,7 +10,7 @@ import streamlit as st
 from core import db, prices
 from core.portfolio import value_cash
 from core.state import engine, reporting_currency
-from core.ui import table
+from core.ui import amount_editor, shown, table
 
 st.title("Other cash & illiquid holdings")
 st.caption("Use **account** to group rows into buckets (e.g. 'Private funds', 'Property', 'UK bank'). "
@@ -42,8 +42,8 @@ df["valued_on"] = pd.to_datetime(df["valued_on"]).dt.date if len(df) else df["va
 df = df.sort_values(["holder", "label"], na_position="last") if len(df) else df
 
 buckets = sorted({str(h).strip() for h in df["holder"].dropna() if str(h).strip()})
-edited = st.data_editor(
-    df, num_rows="dynamic", hide_index=True, width="stretch", key="manual_editor",
+edited = amount_editor(
+    df, ["value", "cost_basis"], num_rows="dynamic", hide_index=True, width="stretch", key="manual_editor",
     disabled=["id"],
     column_order=["holder", "label", "kind", "tax_scheme", "currency", "value", "cost_basis", "mark", "valued_on",
                   "notes", "intercompany", "active"],
@@ -68,7 +68,7 @@ edited = st.data_editor(
                  "on both sides: it counts in each one's own view and cancels out when consolidated."),
     },
 )
-if st.button("Save", type="primary"):
+if edited is not None and st.button("Save", type="primary"):
     e = edited.copy()
     e["active"] = e["active"].fillna(True).astype(bool)
     e["intercompany"] = e["intercompany"].fillna(False).astype(bool)
@@ -125,7 +125,7 @@ if len(act):
     st.caption("Each account's value and cost in its base currency (set below), and in your reporting currency. "
                "Items in other currencies are converted at today's rate.")
     tot = pd.DataFrame(rows).sort_values(f"value {rep}", ascending=False)
-    table(tot, whole=("value", "cost", f"value {rep}", "items"))
+    table(tot, whole=("value", "cost", f"value {rep}", "items"), keep=("items",))
 
     with st.expander("Base currency and owner per account"):
         cur = pd.DataFrame({"account": [n for n in names if n],
@@ -166,8 +166,8 @@ fv = flows.reindex(columns=fcols) if not flows.empty else pd.DataFrame(columns=f
 fv["flow_date"] = pd.to_datetime(fv["flow_date"]).dt.date
 fv = fv.sort_values(["holding", "flow_date"]) if len(fv) else fv
 names = sorted({str(x) for x in list(df.get("label", [])) + list(fv["holding"].dropna()) if str(x).strip()})
-fed = st.data_editor(
-    fv, num_rows="dynamic", hide_index=True, width="stretch", key="flows_editor",
+fed = amount_editor(
+    fv, ["amount", "quantity"], num_rows="dynamic", hide_index=True, width="stretch", key="flows_editor",
     column_order=["flow_date", "holding", "holder", "kind", "currency", "amount", "quantity", "tax_scheme", "notes"],
     column_config={
         "flow_date": st.column_config.DateColumn("date", required=True, format="DD/MM/YYYY"),
@@ -183,7 +183,7 @@ fed = st.data_editor(
                                                             "Blank = taxable"),
     })
 c1, c2 = st.columns(2)
-if c1.button("Save entries", type="primary"):
+if fed is not None and c1.button("Save entries", type="primary"):
     e = fed.copy()
     e["kind"] = e["kind"].str.lower()
     db.replace_rows(eng, db.manual_flows, e)
@@ -201,7 +201,7 @@ with c2.popover("⬆  Upload entries (CSV)"):
         if len(bad):
             st.error(f"{len(bad)} row(s) have a type other than {', '.join(FLOW_KINDS)} and are left out.")
         st.write(f"{len(add)} new row(s).")
-        st.dataframe(add, hide_index=True, width="stretch")
+        table(add, plain=("quantity",) if shown() else ())
         if len(add) and st.button(f"Add {len(add)} entr{'y' if len(add) == 1 else 'ies'}", type="primary"):
             manual_entries.add(eng, add)
             st.success("Added; holdings updated.")

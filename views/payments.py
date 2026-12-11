@@ -8,8 +8,8 @@ import streamlit as st
 from core import db, prices
 from core.tax import to_gbp
 from core.payments import (CATEGORIES, ILLIQUID, is_labels_file, mark_spot_fx, match_labels, read_labels,
-                           suggest_pairs, sync_private_funds, with_defaults)
-from core.ui import table
+                           suggest_pairs, sync_private_funds, payments_with_defaults)
+from core.ui import amount_editor, table
 from core.state import engine
 
 st.title("Payments")
@@ -17,7 +17,7 @@ st.caption("Deposits, withdrawals and card spending from all accounts. Add who p
            "Labels stay with the transaction even if you re-import the statement. Where the statement names the "
            "counterparty (or the merchant, for card spending) that name is used until you change it.")
 eng = engine()
-p_all = with_defaults(db.payments(eng))
+p_all = payments_with_defaults(eng)
 if p_all.empty:
     st.info("No payments yet. Import a statement first.")
     st.stop()
@@ -53,7 +53,7 @@ if ill:
                                 "last_date"]]
         table(fd.rename(columns={"label": "fund", "currency": "fund currency", "cost": "net paid in",
                                  "payment_currencies": "paid in", "last_date": "last payment"}),
-              whole=["payments", "converted"])
+              whole=["payments", "converted"], keep=["payments", "converted"])
         if any(i["not_converted"] for i in ill):
             st.warning("Some payments couldn't be converted (no exchange rate) and are left out of the cost.")
 
@@ -68,7 +68,7 @@ if pairs:
                          "to": x["in_account"], "in date": x["in_date"],
                          "received": round(x["amount"], 2), "received ccy": x["in_currency"],
                          "conversion": x["conversion"] or "", "days apart": x["days_apart"]} for x in pairs])
-    ed = st.data_editor(sdf, hide_index=True, width="stretch", key="pairs_ed",
+    ed = amount_editor(sdf, ["sent", "received"], hide_index=True, width="stretch", key="pairs_ed",
                         disabled=[c for c in sdf.columns if c != "accept"],
                         column_config={"sent": st.column_config.NumberColumn(format="accounting"),
                                        "received": st.column_config.NumberColumn(format="accounting")})
@@ -136,8 +136,8 @@ if known_labels:
     st.caption("Labels used before: " + "; ".join(known_labels[:20]))
 grid = view[["id", "account_id", "fingerprint", "trade_date", "account_name", "currency", "amount",
              "label", "category"]].copy()
-ed = st.data_editor(
-    grid, hide_index=True, width="stretch", key="pay_ed",
+ed = amount_editor(
+    grid, ["amount"], hide_index=True, width="stretch", key="pay_ed",
     disabled=["id", "account_id", "fingerprint", "trade_date", "account_name", "currency", "amount"],
     column_order=["trade_date", "account_name", "currency", "amount", "label", "category"],
     column_config={

@@ -21,6 +21,23 @@ def _blank(v) -> bool:
     return v is None or (isinstance(v, float) and pd.isna(v)) or not str(v).strip()
 
 
+_pwd = None
+
+
+def _payments_with_defaults(engine):
+    from core import db
+    return with_defaults(db.payments(engine))
+
+
+def payments_with_defaults(engine) -> pd.DataFrame:
+    """with_defaults(db.payments(engine)), kept until something is written."""
+    global _pwd
+    if _pwd is None:
+        from core import db
+        _pwd = db._cached(_payments_with_defaults)
+    return _pwd(engine)
+
+
 def with_defaults(p: pd.DataFrame) -> pd.DataFrame:
     """Fill labels the statement already gives, without saving them:
     - card expenses: label = merchant, category = spending
@@ -196,7 +213,7 @@ def illiquid_payments(engine):
     convert(amount, from_ccy, to_ccy, date) uses that day's rate (None if no rate)."""
     from core import db, prices
     from core.tax import gbp_rate
-    p = with_defaults(db.payments(engine))
+    p = payments_with_defaults(engine)
     flows = flows_as_payments(db.read_table(engine, db.manual_flows))
     if not flows.empty:
         p = pd.concat([p, flows], ignore_index=True) if not p.empty else flows

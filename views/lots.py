@@ -9,6 +9,7 @@ import streamlit as st
 
 from core import db, prices
 from core.state import engine
+from core.ui import amount_editor, mask_note
 from core.tax_report import build
 
 st.title("Opening lots")
@@ -42,7 +43,7 @@ if not tx.empty:
     if need:
         with st.container(border=True):
             st.markdown(f"**Still needs a cost ({len(need)})**")
-            st.markdown("\n".join(f"- {n}" for n in need))
+            st.markdown("\n".join(f"- {mask_note(n)}" for n in need))
     else:
         st.success("Every security the Tax page uses has a cost.")
 
@@ -68,8 +69,9 @@ missing_links = view["instrument_key"].isna().sum() if len(view) else 0
 if missing_links:
     st.warning(f"{missing_links} lot(s) aren't linked to a security yet: pick it in the 'security' column.")
 
-ed = st.data_editor(
-    view, num_rows="dynamic", hide_index=True, width="stretch", key="lots_page_ed",
+ed = amount_editor(
+    view, ["quantity", "cost_ccy", "per unit (ccy)", "gbp_cost", "GBP used", "£ per unit"],
+    num_rows="dynamic", hide_index=True, width="stretch", key="lots_page_ed",
     column_order=["instrument_key", "description", "lot_date", "quantity", "currency", "cost_ccy", "per unit (ccy)",
                   "gbp_cost", "GBP used", "£ per unit", "how", "basis", "notes"],
     disabled=["£ per unit", "per unit (ccy)", "GBP used", "how"],
@@ -99,6 +101,8 @@ ed = st.data_editor(
                                                     help="Opening price: GBP cost ÷ quantity (updates when you save)"),
     })
 c1, c2 = st.columns([1, 1])
+if ed is None:
+    st.stop()                      # amounts hidden: nothing to save or download
 if c1.button("Save", type="primary"):
     e = ed.drop(columns=["£ per unit", "per unit (ccy)", "GBP used", "how"]).copy()
     bad = e["gbp_cost"].isna() & (e["cost_ccy"].isna() | e["currency"].isna())
