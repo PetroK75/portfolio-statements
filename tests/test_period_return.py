@@ -101,3 +101,67 @@ def test_trades_after_the_statement_date_are_ignored():
                       as_of={"A": dt.date(2026, 11, 30)})
     assert r.start_value == pytest.approx(1000)
     assert r.flows == 0
+
+
+def test_lines_at_undoes_trades_and_cash():
+    from core.period_return import lines_at
+    now = lines(["A", "XX:AAA", "Stock", 100, 100, "EUR", 1200.0], ["A", None, "Cash", 450.0, 450.0, "EUR", 450.0])
+    t = txs(["A", "XX:AAA", "buy", "2026-07-02", 50, -550.0, "EUR"])
+    at = lines_at(now, t, START, TODAY, ps, flat_fx)
+    cash = at[at["asset_class"] == "Cash"].iloc[0]
+    stock = at[at["asset_class"] == "Stock"].iloc[0]
+    assert cash["units"] == pytest.approx(1000)          # the 550 spent is back in cash
+    assert stock["units"] == pytest.approx(50)
+    assert stock["market_value"] == pytest.approx(500)   # 50 at the start price of 10
+
+
+def test_monthly_history_chains_to_the_direct_return():
+    from core.period_return import chained, monthly_history
+    idx = pd.date_range("2025-12-01", "2026-12-31", freq="D")
+    PRICES["XX:BBB"] = pd.Series([10 + i / 100 for i in range(len(idx))], index=idx)
+    now = lines(["A", "XX:BBB", "Stock", 100, 100, "EUR", 100 * float(PRICES["XX:BBB"].iloc[-1])])
+    h = monthly_history(now, txs(), pd.DataFrame(), TODAY, ps, flat_fx, months=12)
+    assert list(h["date"])[:2] == [dt.date(2025, 11, 30), dt.date(2025, 12, 31)]
+    assert len(h) == 14                                   # 13 month-ends and today
+    direct = float(PRICES["XX:BBB"].iloc[-1]) / float(PRICES["XX:BBB"][PRICES["XX:BBB"].index <= "2025-12-31"].iloc[-1]) - 1
+    assert chained(h["liquid_return"].iloc[2:]) == pytest.approx(direct)
+    assert h["net_worth"].iloc[1] == pytest.approx(100 * float(PRICES["XX:BBB"][PRICES["XX:BBB"].index <= "2025-12-31"].iloc[-1]))
+    del PRICES["XX:BBB"]
+
+
+def test_a_split_is_not_a_trade_and_units_are_in_todays_terms():
+    from core.period_return import lines_at
+    # 50 held at the start (pre-split), a 2-for-1 split mid-year: 100 today. Yahoo prices are split-adjusted.
+    now = lines(["A", "XX:AAA", "Stock", 100, 100, "EUR", 1200.0])
+    t = txs(["A", "XX:AAA", "corporate_action", "2026-07-02", 50, 0.0, "EUR"])
+    r = liquid_return(now, t, START, TODAY, ps, flat_fx)
+    assert r.flows == 0
+    assert r.start_value == pytest.approx(1000)         # 100 split-adjusted units at 10
+    assert r.pct == pytest.approx(0.2)
+    at = lines_at(now, t, START, TODAY, ps, flat_fx)
+    assert at.iloc[0]["units"] == pytest.approx(100)
+
+
+def test_a_purchase_before_a_split_counts_in_todays_terms():
+    # 20 bought in the year before a 2-for-1 split: 40 of today's 100 came from it
+    now = lines(["A", "XX:AAA", "Stock", 100, 100, "EUR", 1200.0])
+    t = txs(["A", "XX:AAA", "buy", "2026-03-01", 20, -210.0, "EUR"],
+            ["A", "XX:AAA", "corporate_action", "2026-07-02", 50, 0.0, "EUR"])
+    r = liquid_return(now, t, START, TODAY, ps, flat_fx)
+    assert r.start_value == pytest.approx(600)          # 60 of today's units at 10
+    assert r.flows == pytest.approx(210)
+
+
+def test_illiquid_history_and_payments():
+    from core.period_return import PeriodReturn, illiquid_value
+    hist = {1: [(dt.date(2025, 6, 30), 900.0), (dt.date(2026, 6, 30), 1300.0)]}
+    flows = {1: [(dt.date(2025, 3, 1), -1000.0), (dt.date(2026, 3, 1), -200.0)]}
+    assert illiquid_value(1, 1300.0, hist, flows, dt.date(2025, 1, 1)) == 0.0       # before the first payment
+    assert illiquid_value(1, 1300.0, hist, flows, dt.date(2025, 4, 1)) == 1000.0    # paid in, not yet valued
+    assert illiquid_value(1, 1300.0, hist, flows, dt.date(2025, 12, 31)) == 900.0
+    ill = pd.DataFrame([{"item_id": 1, "currency": "EUR", "net_local": 1300.0, "net": 1300.0}])
+    n = with_illiquid(PeriodReturn(start=START), ill, flat_fx, hist, flows, end=TODAY)
+    assert n.start_value == 900 and n.end_value == 1300
+    assert n.flows == 200                                  # the 200 paid in is not a gain
+    assert n.gain == pytest.approx(200)
+    assert n.pct == pytest.approx(200 / (900 + 200 * (TODAY - dt.date(2026, 3, 1)).days / 365))

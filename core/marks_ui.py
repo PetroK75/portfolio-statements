@@ -64,5 +64,67 @@ def editor(engine, key: str, only_ids: Optional[set] = None) -> None:
                 marks.save(engine, rid, new_m, when)
                 changed = True
             n_ += changed
+        from core import db
+        db.record_valuations(engine)                 # each new mark also goes into the valuation history
         st.success(f"Saved {n_} holding(s).")
+        st.rerun()
+
+
+def history(engine, key: str) -> None:
+    """Pick an illiquid holding to see and edit its past values (used for the monthly history)."""
+    from core import db
+    from core.ui import mask_frame, shown
+    mk = marks.table(engine)
+    if mk.empty:
+        return
+    st.markdown("#### Valuation history")
+    st.caption("Click a holding to open its past values: one row per date, in the holding's own currency. "
+               "They value it month by month in the Dashboard's history; each new mark is added here "
+               "automatically. You can paste rows from a spreadsheet into the table.")
+    vh = db.read_table(engine, db.valuation_history)
+    counts = vh.groupby("item_id").agg(entries=("id", "size"), since=("valued_on", "min")) if not vh.empty \
+        else pd.DataFrame(columns=["entries", "since"])
+    mk = mk.sort_values(["holder", "label"], na_position="last").reset_index(drop=True)
+    view = pd.DataFrame({"account": mk["holder"], "holding": mk["label"], "currency": mk["currency"],
+                         "value": mk["value"],
+                         "entries": mk["id"].map(counts["entries"]).fillna(0).astype(int) if len(counts) else 0,
+                         "since": mk["id"].map(counts["since"]) if len(counts) else None})
+    if not shown():
+        view = mask_frame(view, ["value"])
+    ev = st.dataframe(view, hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row",
+                      key=key, column_config={"value": st.column_config.NumberColumn("current value",
+                                                                                     format="accounting"),
+                                              "since": st.column_config.DateColumn("first value",
+                                                                                   format="DD MMM YYYY")})
+    sel = ev.selection.rows if ev is not None and hasattr(ev, "selection") else []
+    if sel:
+        it = mk.iloc[sel[0]]
+        _history_dialog(engine, int(it["id"]), str(it["label"]), str(it["currency"]), key)
+
+
+@st.dialog("Valuation history", width="large")
+def _history_dialog(engine, item_id: int, label: str, ccy: str, key: str) -> None:
+    from core import db
+    from core.ui import amount_editor
+    st.markdown(f"**{label}** · values in {ccy}")
+    vh = db.read_table(engine, db.valuation_history)
+    rows = vh[vh["item_id"] == item_id][["valued_on", "value", "notes"]] if not vh.empty else \
+        pd.DataFrame(columns=["valued_on", "value", "notes"])
+    rows = rows.assign(valued_on=pd.to_datetime(rows["valued_on"]).dt.date).sort_values("valued_on",
+                                                                                         ascending=False)
+    ed = amount_editor(rows.reset_index(drop=True), ["value"], num_rows="dynamic", hide_index=True,
+                       width="stretch", key=f"{key}_{item_id}_ed",
+                       column_config={
+                           "valued_on": st.column_config.DateColumn("date", format="DD MMM YYYY", required=True),
+                           "value": st.column_config.NumberColumn(f"value ({ccy})", format="accounting",
+                                                                  required=True),
+                           "notes": st.column_config.TextColumn("notes")})
+    if ed is not None and st.button("Save history", type="primary", key=f"{key}_{item_id}_save"):
+        latest = db.save_valuation_history(engine, item_id, ed)
+        cur = marks.table(engine)
+        cur = cur[cur["id"] == item_id]
+        if latest and (cur.empty or pd.isna(cur["valued_on"].iloc[0])
+                       or pd.Timestamp(cur["valued_on"].iloc[0]).date() <= latest[0]):
+            marks.set_value(engine, item_id, latest[1], latest[0])   # the latest value is the current one
+        st.success("Saved.")
         st.rerun()

@@ -166,6 +166,16 @@ manual_items = Table(
     Column("mark", Float),                           # value as a multiple of cost (e.g. 2 = worth twice what it cost)
 )
 
+valuation_history = Table(
+    "valuation_history", metadata,                     # past values of an illiquid holding (Other holdings)
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("item_id", Integer, ForeignKey("manual_items.id", ondelete="CASCADE"), nullable=False),
+    Column("valued_on", Date, nullable=False),
+    Column("value", Float, nullable=False),            # in the holding's own currency
+    Column("notes", Text),
+    UniqueConstraint("item_id", "valued_on", name="uq_valuation_day"),
+)
+
 manual_flows = Table(
     "manual_flows", metadata,
     Column("id", Integer, primary_key=True, autoincrement=True),
@@ -234,6 +244,26 @@ market_cache = Table(
     Column("data", Text),                               # JSON: info, earnings date, EPS estimate
     Column("fetched_at", DateTime),                     # last successful fetch (UTC)
     Column("tried_at", DateTime),                       # last attempt, successful or not (UTC)
+)
+
+price_history = Table(
+    "price_history", metadata,                          # daily closes from Yahoo, kept once final (market data only)
+    Column("symbol", String(40), primary_key=True),
+    Column("day", Date, primary_key=True),
+    Column("close", Float, nullable=False),
+)
+
+price_splits = Table(
+    "price_splits", metadata,                           # splits Yahoo has adjusted price_history for
+    Column("symbol", String(40), primary_key=True),
+    Column("day", Date, primary_key=True),
+    Column("ratio", Float, nullable=False),             # new shares per old share (2 = two-for-one)
+)
+
+price_history_from = Table(
+    "price_history_from", metadata,                     # how far back each symbol's history has been fetched
+    Column("symbol", String(40), primary_key=True),
+    Column("checked_from", Date, nullable=False),
 )
 
 tx_labels = Table(
@@ -772,6 +802,52 @@ def upsert_note(engine: Engine, instrument_key: str, note: str, tags: str) -> No
             conn.execute(insert(notes).values(instrument_key=instrument_key, **values))
 
 
+def record_valuations(engine: Engine) -> int:
+    """Keep each illiquid holding's current value in its valuation history (one value per day: a later
+    mark on the same day replaces it). Returns the number of values written."""
+    n = 0
+    with engine.begin() as conn:
+        items = conn.execute(select(manual_items.c.id, manual_items.c.value, manual_items.c.valued_on)
+                             .where(and_(manual_items.c.kind == "illiquid", manual_items.c.valued_on.isnot(None)))
+                             ).all()
+        have = {(r.item_id, pd.Timestamp(r.valued_on).date()): r.value for r in conn.execute(
+            select(valuation_history.c.item_id, valuation_history.c.valued_on, valuation_history.c.value)).all()}
+        for it in items:
+            if it.value is None:
+                continue
+            k = (it.id, pd.Timestamp(it.valued_on).date())
+            if k not in have:
+                conn.execute(insert(valuation_history).values(item_id=k[0], valued_on=k[1], value=float(it.value)))
+                n += 1
+            elif abs(float(have[k]) - float(it.value)) > 0.005:
+                conn.execute(update(valuation_history).where(and_(valuation_history.c.item_id == k[0],
+                                                                  valuation_history.c.valued_on == k[1]))
+                             .values(value=float(it.value)))
+                n += 1
+    return n
+
+
+def save_valuation_history(engine: Engine, item_id: int, rows: pd.DataFrame):
+    """Replace one holding's valuation history with these rows (valued_on, value, notes). Returns the
+    latest (date, value), or None."""
+    clean = []
+    for r in rows.to_dict("records"):
+        d, v = r.get("valued_on"), r.get("value")
+        if d is None or v is None or pd.isna(d) or pd.isna(v):
+            continue
+        clean.append(dict(item_id=int(item_id), valued_on=pd.Timestamp(d).date(), value=float(v),
+                          notes=r.get("notes") if isinstance(r.get("notes"), str) and r.get("notes") else None))
+    by_day = {c["valued_on"]: c for c in clean}                 # one value per day: the last one entered
+    with engine.begin() as conn:
+        conn.execute(delete(valuation_history).where(valuation_history.c.item_id == int(item_id)))
+        if by_day:
+            conn.execute(insert(valuation_history), list(by_day.values()))
+    if not by_day:
+        return None
+    d = max(by_day)
+    return d, by_day[d]["value"]
+
+
 def replace_rows(engine: Engine, table: Table, df: pd.DataFrame, key: str = "id") -> None:
     """Persist an edited data_editor frame for a simple table: rows with an id are
     updated, rows without are inserted, ids no longer present are deleted."""
@@ -993,7 +1069,7 @@ def clear_read_cache() -> None:
 
 
 # writes to these tables don't change anything the read cache holds (company data is read separately)
-_NO_CLEAR = _re.compile(r'^\s*(insert\s+into|update|delete\s+from)\s+"?(public"?\.)?"?market_cache\b', _re.I)
+_NO_CLEAR = _re.compile(r'^\s*(insert\s+into|update|delete\s+from)\s+"?(public"?\.)?"?(market_cache|price_history|price_history_from|price_splits)\b', _re.I)
 
 
 @_event.listens_for(Engine, "before_cursor_execute")

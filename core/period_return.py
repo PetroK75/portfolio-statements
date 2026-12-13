@@ -51,23 +51,113 @@ def period_starts(today: dt.date) -> Dict[str, dt.date]:
 
 
 def _on(s: Optional[pd.Series], when) -> float:
+    """The last value on or before `when`."""
     if s is None:
         return np.nan
-    s = s.dropna()
-    s = s[s.index <= pd.Timestamp(when)]
-    return float(s.iloc[-1]) if not s.empty else np.nan
+    if s.hasnans:
+        s = s.dropna()
+    i = s.index.searchsorted(pd.Timestamp(when), side="right")
+    return float(s.iloc[i - 1]) if i else np.nan
+
+
+def memoized(price_series, fx_on):
+    """The same lookups, each answered once (they are asked for every month and holding)."""
+    ps, fx = {}, {}
+
+    def p(k):
+        if k not in ps:
+            s, c = price_series(k)
+            ps[k] = (s.dropna().sort_index() if s is not None else None, c)
+        return ps[k]
+
+    def f(c, d):
+        key = (c, pd.Timestamp(d).normalize())
+        if key not in fx:
+            fx[key] = fx_on(c, d)
+        return fx[key]
+    return p, f
+
+
+def _num(x) -> float:
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return 0.0
+    return 0.0 if x != x else x
+
+
+def _window(tx: pd.DataFrame, accounts: set, after, until: dict, today) -> pd.DataFrame:
+    """Transactions of these accounts after `after` and up to each account's cut-off."""
+    if tx is None or tx.empty:
+        return pd.DataFrame(columns=["account_name", "instrument_key", "tx_type", "trade_date", "quantity",
+                                     "amount", "currency"])
+    w = tx[tx["account_name"].astype(str).isin(accounts)]
+    d = pd.to_datetime(w["trade_date"])
+    cut = w["account_name"].astype(str).map(lambda a: pd.Timestamp(min(pd.Timestamp(until.get(a) or today),
+                                                                          pd.Timestamp(today))))
+    w = w[(d > pd.Timestamp(after)) & (d <= cut)].copy()
+    w["trade_date"] = pd.to_datetime(w["trade_date"])
+    w["account_name"] = w["account_name"].astype(str)
+    return w
+
+
+def _by_holding(frame: pd.DataFrame, acct_col: str) -> dict:
+    """{(account, instrument_key): [row dicts]}: looked up as plain Python, which is fast."""
+    out: dict = {}
+    if frame is None or frame.empty:
+        return out
+    for r in frame.to_dict("records"):
+        out.setdefault((str(r[acct_col]), r["instrument_key"]), []).append(r)
+    return out
+
+
+def _holding_now(rows: list):
+    """units, value, quote currency, multiplier (units per quantity), asset classes of today's rows."""
+    units = sum(_num(r["units"]) for r in rows)
+    value = sum(_num(r["market_value"]) for r in rows)
+    ccy = rows[0]["quote_ccy"] if rows else None
+    qs = [r["quantity"] for r in rows]
+    qsum = sum(_num(q) for q in qs) if rows and all(q is not None and q == q for q in qs) else 0.0
+    return units, value, ccy, (units / qsum if qsum else 1.0), {r["asset_class"] for r in rows}
+
+
+def _in_todays_terms(moved: list, units_now: float, mult: float) -> list:
+    """Each share movement with its quantity in today's units, newest first, and whether it was a split.
+    A corporate action with no money on the same holding that leaves shares both before and after it is a
+    split, consolidation or bonus issue: prices from Yahoo are adjusted for those, so units are counted in
+    today's terms throughout and the split itself is neither a trade nor money in or out."""
+    out, units, factor = [], units_now, 1.0          # factor: today's units per unit at that time
+    for r in sorted(moved, key=lambda r: r["trade_date"], reverse=True):
+        q = _num(r["quantity"]) * mult
+        if r["tx_type"] == "corporate_action" and not _num(r["amount"]) and q:
+            after = units / factor
+            before = after - q
+            if after > 1e-9 and before > 1e-9:
+                factor *= after / before
+                out.append((r, 0.0, True))
+                continue
+        out.append((r, q * factor, False))
+        units -= q * factor
+    return out
+
+
+def _traded_price(moved: list, mult: float):
+    """Average price per unit the holding was traded at, and its currency (for one with no price history)."""
+    t = [r for r in moved if _num(r["amount"]) and _num(r["quantity"])]
+    if not t:
+        return np.nan, None
+    return sum(abs(_num(r["amount"])) for r in t) / sum(abs(_num(r["quantity"])) for r in t) / mult, t[0]["currency"]
 
 
 def liquid_return(lines: pd.DataFrame, tx: pd.DataFrame, start: dt.date, today: dt.date,
                   price_series: Callable[[str], tuple], fx_on: Callable[[str, object], float],
                   as_of: Dict[str, dt.date] = None, history_from: Dict[str, dt.date] = None) -> PeriodReturn:
     """lines: the liquid holdings today — account, instrument_key (None for cash), asset_class, units,
-    quote_ccy, market_value (reporting currency). tx: transactions of the same accounts (account_name,
-    instrument_key, tx_type, trade_date, quantity, amount, currency).
+    quantity, quote_ccy, market_value (reporting currency). tx: transactions of the same accounts
+    (account_name, instrument_key, tx_type, trade_date, quantity, amount, currency).
     price_series(instrument_key) → (daily closes in quote currency, quote currency) or (None, None).
     fx_on(ccy, date) → rate to the reporting currency. as_of: statement date per account (trades after it
-    are already in today's units only if a later statement says so: they're ignored).
-    history_from: first statement date per account."""
+    aren't in today's holdings: they're ignored). history_from: first statement date per account."""
     out = PeriodReturn(start=start)
     as_of, history_from = as_of or {}, history_from or {}
     t_end = (pd.Timestamp(today) - pd.Timestamp(start)).days or 1
@@ -80,95 +170,71 @@ def liquid_return(lines: pd.DataFrame, tx: pd.DataFrame, start: dt.date, today: 
         if h is not None and pd.Timestamp(h) > pd.Timestamp(start):
             out.short_history.append(a)
 
-    # cash: today's balance throughout, moved by exchange rates
+    # cash: the balance at the end throughout, moved by exchange rates
     is_cash = lines["asset_class"].eq("Cash") if not lines.empty else pd.Series(dtype=bool)
-    for r in lines[is_cash].itertuples() if not lines.empty else []:
-        v1 = float(r.market_value or 0)
-        f0 = fx_on(r.quote_ccy, start)
-        amt = float(r.quantity) if r.quantity is not None and pd.notna(r.quantity) else np.nan
-        v0 = amt * f0 if pd.notna(amt) and pd.notna(f0) else v1
+    for r in lines[is_cash].to_dict("records") if not lines.empty else []:
+        v1 = _num(r["market_value"])
+        f0 = fx_on(r["quote_ccy"], start)
+        q = r["quantity"]
+        v0 = float(q) * f0 if q is not None and q == q and pd.notna(f0) else v1
         out.start_value += v0
         out.end_value += v1
         out.gain += v1 - v0
 
-    # securities, per account and holding: today's, and any traded in the period
-    w = pd.DataFrame()
-    if tx is not None and not tx.empty:
-        w = tx[tx["account_name"].astype(str).isin(accounts) & tx["instrument_key"].notna()].copy()
-        w["trade_date"] = pd.to_datetime(w["trade_date"])
-        w = w[w["trade_date"] > pd.Timestamp(start)]
-        if not w.empty:
-            cut = w["account_name"].astype(str).map(lambda a: pd.Timestamp(as_of.get(a) or today))
-            w = w[w["trade_date"] <= cut]
+    # securities, per account and holding: those held at the end, and any traded in the period
+    w = _window(tx, accounts, start, as_of, today)
+    w = w[w["instrument_key"].notna()]
     sec = lines[~is_cash] if not lines.empty else lines
-    keys = set(zip(sec["account"].astype(str), sec["instrument_key"])) if not sec.empty else set()
-    if not w.empty:
-        keys |= set(zip(w["account_name"].astype(str), w["instrument_key"]))
-
-    cache: dict = {}
-
-    def series(k):
-        if k not in cache:
-            cache[k] = price_series(k)
-        return cache[k]
-
-    for acct, k in sorted(keys, key=lambda x: (x[0], str(x[1]))):
-        now = sec[(sec["account"].astype(str) == acct) & (sec["instrument_key"] == k)] if not sec.empty else sec
-        units_now = float(now["units"].fillna(0).sum()) if not now.empty else 0.0
-        v1 = float(now["market_value"].fillna(0).sum()) if not now.empty else 0.0
-        ccy = now["quote_ccy"].iloc[0] if not now.empty else None
-        mine = w[(w["account_name"].astype(str) == acct) & (w["instrument_key"] == k)] if not w.empty else w
-        moved = mine[mine["tx_type"].isin(MOVES)] if not mine.empty else mine
-        mult = (units_now / float(now["quantity"].sum())) if (not now.empty and now["quantity"].notna().all()
-                                                              and float(now["quantity"].sum())) else 1.0
-        q_moved = float(moved["quantity"].fillna(0).sum()) * mult if not moved.empty else 0.0
-        units0 = units_now - q_moved
-        s, s_ccy = series(k)
-        ccy = ccy or s_ccy or (mine["currency"].iloc[0] if not mine.empty else None)
-        p0 = _on(s, start) if s is not None else np.nan
+    now_g, w_g = _by_holding(sec, "account"), _by_holding(w, "account_name")
+    for acct, k in sorted(set(now_g) | set(w_g), key=lambda x: (x[0], str(x[1]))):
+        now, mine = now_g.get((acct, k), []), w_g.get((acct, k), [])
+        units_now, v1, ccy, mult, classes = _holding_now(now)
+        moved = [r for r in mine if r["tx_type"] in MOVES]
+        terms = _in_todays_terms(moved, units_now, mult)
+        units0 = units_now - sum(q for _, q, _ in terms)
+        today_q = {id(r): (q, split) for r, q, split in terms}
+        s, s_ccy = price_series(k)
+        ccy = ccy or s_ccy or (mine[0]["currency"] if mine else None)
+        f_today = fx_on(ccy, today) if s is None or units_now else None
 
         def price_at(d):
             p = _on(s, d) if s is not None else np.nan
-            if pd.isna(p) and units_now:                       # no history: today's price in its own currency
-                f = fx_on(ccy, today)
-                p = v1 / units_now / f if f else np.nan
+            if pd.isna(p) and units_now and f_today:          # no history: today's price in its own currency
+                p = v1 / units_now / f_today
             return p
 
-        unpriced = not now.empty and now["asset_class"].isin(["Loan"]).all()   # e.g. a mortgage: no price
+        p0 = _on(s, start) if s is not None else np.nan
         if pd.isna(p0):
             p0 = price_at(start)
-            if abs(units0) > 1e-9 and pd.notna(p0) and not unpriced:
-                out.no_history.append(k)
+            if abs(units0) > 1e-9 and pd.notna(p0) and not (classes and classes <= {"Loan"}):
+                out.no_history.append(k)                       # a loan (e.g. a mortgage) has no price anyway
         if abs(units0) <= 1e-9 * max(1.0, abs(units_now)):
             units0 = 0.0
         f0 = fx_on(ccy, start)
         v0 = units0 * p0 * f0 if units0 and pd.notna(p0) and pd.notna(f0) else 0.0
-        if units0 and not v0:
-            # sold out and no price history: the average price it was traded at in the period
-            traded = moved[moved["amount"].fillna(0).ne(0) & moved["quantity"].fillna(0).ne(0)] \
-                if not moved.empty else moved
-            if not traded.empty:
-                per = float(traded["amount"].abs().sum() / traded["quantity"].abs().sum())
-                ft = fx_on(traded["currency"].iloc[0], start)
-                v0 = units0 / mult * per * ft if pd.notna(ft) else 0.0
+        if units0 and not v0:                                 # sold out, no price history: its traded price
+            per, t_ccy = _traded_price(moved, mult)
+            ft = fx_on(t_ccy, start) if t_ccy else np.nan
+            v0 = units0 * per * ft if pd.notna(per) and pd.notna(ft) else 0.0
             if k not in out.no_history:
                 out.no_history.append(k)
 
         flows = wflows = income = 0.0
-        for r in mine.itertuples() if not mine.empty else []:
-            d = r.trade_date
-            amt = float(r.amount) if r.amount is not None and pd.notna(r.amount) else 0.0
-            fx = fx_on(r.currency, d) if amt else 1.0
-            if r.tx_type in MOVES:
+        for r in mine:
+            d, amt = r["trade_date"], _num(r["amount"])
+            fx = fx_on(r["currency"], d) if amt else 1.0
+            if r["tx_type"] in MOVES:
+                q_today, split = today_q.get(id(r), (0.0, False))
+                if split:
+                    continue
                 if amt:
                     f = -amt * fx                              # a purchase (negative amount) is money put in
                 else:                                          # shares in or out with no money: at market value
-                    q = float(r.quantity or 0) * mult
                     p, fq = price_at(d), fx_on(ccy, d)
-                    f = q * p * fq if pd.notna(p) and pd.notna(fq) else 0.0
+                    f = q_today * p * fq if pd.notna(p) and pd.notna(fq) else 0.0
                 flows += f
                 wflows += f * weight(d)
-            elif r.tx_type in INCOME and amt and pd.notna(fx):
+            elif r["tx_type"] in INCOME and amt and pd.notna(fx):
                 income += amt * fx
         out.start_value += v0
         out.end_value += v1
@@ -178,17 +244,148 @@ def liquid_return(lines: pd.DataFrame, tx: pd.DataFrame, start: dt.date, today: 
     return out
 
 
-def with_illiquid(liquid: PeriodReturn, illiquid: pd.DataFrame, fx_on: Callable[[str, object], float]) -> PeriodReturn:
-    """Net worth: the liquid return plus illiquid holdings at their current valuation, moved by exchange rates.
-    illiquid: currency, net_local, net (reporting currency)."""
+def illiquid_value(item_id, current: float, history: dict, flows: dict, when) -> float:
+    """An illiquid holding's value (own currency) at `when`: the latest valuation on or before it; before
+    the first one, what was paid in less what came back so far (0 before the first payment); with neither,
+    the first known valuation (or today's)."""
+    w = pd.Timestamp(when).date()
+    h = history.get(item_id) or []
+    past = [v for d, v in h if d <= w]
+    if past:
+        return past[-1]
+    f = flows.get(item_id) or []
+    if f:
+        return max(0.0, -sum(a for d, a in f if d <= w))
+    return h[0][1] if h else current
+
+
+def with_illiquid(liquid: PeriodReturn, illiquid: pd.DataFrame, fx_on: Callable[[str, object], float],
+                  history: dict = None, flows: dict = None, end=None) -> PeriodReturn:
+    """Net worth: the liquid return plus the illiquid holdings. illiquid: item_id, currency, net_local
+    (today's value), net (reporting currency). history: {item_id: [(date, value)] oldest first};
+    flows: {item_id: [(date, amount)]}, paid in negative, money back positive. Without a history a holding
+    keeps today's valuation and moves only with exchange rates. Money paid in is not a gain, money back is
+    not a loss. end: the period's last day (today if not given)."""
+    history, flows = history or {}, flows or {}
     out = PeriodReturn(start=liquid.start, gain=liquid.gain, start_value=liquid.start_value, flows=liquid.flows,
                        weighted_flows=liquid.weighted_flows, end_value=liquid.end_value,
                        no_history=list(liquid.no_history), short_history=list(liquid.short_history))
-    for r in illiquid.itertuples() if illiquid is not None and not illiquid.empty else []:
-        v1 = float(r.net or 0)
-        f0 = fx_on(r.currency, liquid.start)
-        v0 = float(r.net_local) * f0 if pd.notna(f0) and pd.notna(r.net_local) else v1
+    if illiquid is None or illiquid.empty:
+        return out
+    end = pd.Timestamp(end).date() if end is not None else dt.date.today()
+    start = pd.Timestamp(liquid.start).date()
+    t_end = (end - start).days or 1
+    for r in illiquid.to_dict("records"):
+        iid, ccy, cur = r.get("item_id"), r["currency"], _num(r.get("net_local"))
+        f0, f1 = fx_on(ccy, start), fx_on(ccy, end)
+        if pd.isna(f0) or pd.isna(f1):
+            continue
+        v0 = illiquid_value(iid, cur, history, flows, start) * f0
+        v1 = illiquid_value(iid, cur, history, flows, end) * f1
+        put = wput = 0.0
+        for d, a in flows.get(iid) or []:
+            if start < d <= end:
+                fd = fx_on(ccy, d)
+                if pd.notna(fd):
+                    put += -a * fd                              # paid in (negative amount) is money put in
+                    wput += -a * fd * (end - d).days / t_end
         out.start_value += v0
         out.end_value += v1
-        out.gain += v1 - v0
+        out.flows += put
+        out.weighted_flows += wput
+        out.gain += v1 - v0 - put
     return out
+
+
+def lines_at(lines: pd.DataFrame, tx: pd.DataFrame, when: dt.date, today: dt.date,
+             price_series: Callable[[str], tuple], fx_on: Callable[[str, object], float],
+             as_of: Dict[str, dt.date] = None) -> pd.DataFrame:
+    """The liquid holdings as they were at the close of `when`, rebuilt from today's (lines, as in
+    liquid_return) by undoing the trades since: units − units moved, cash − every amount booked since.
+    Valued at that day's close and exchange rate; a holding without a price then keeps today's price in
+    its own currency. Same columns as lines."""
+    as_of = as_of or {}
+    cols = ["account", "instrument_key", "asset_class", "units", "quantity", "quote_ccy", "market_value"]
+    if lines is None or lines.empty:
+        return pd.DataFrame(columns=cols)
+    accounts = set(lines["account"].astype(str))
+    w = _window(tx, accounts, when, as_of, today)
+    rows = []
+    is_cash = lines["asset_class"].eq("Cash")
+    booked = w.groupby(["account_name", "currency"])["amount"].sum().to_dict() if not w.empty else {}
+    for r in lines[is_cash].to_dict("records"):
+        amt = _num(r["quantity"]) - _num(booked.get((str(r["account"]), r["quote_ccy"]), 0.0))
+        f = fx_on(r["quote_ccy"], when)
+        rows.append(dict(account=r["account"], instrument_key=None, asset_class="Cash", units=amt, quantity=amt,
+                         quote_ccy=r["quote_ccy"], market_value=amt * f if pd.notna(f) else np.nan))
+    ws = w[w["instrument_key"].notna() & w["tx_type"].isin(MOVES)] if not w.empty else w
+    now_g, ws_g = _by_holding(lines[~is_cash], "account"), _by_holding(ws, "account_name")
+    for acct, k in sorted(set(now_g) | set(ws_g), key=lambda x: (x[0], str(x[1]))):
+        now, moved = now_g.get((acct, k), []), ws_g.get((acct, k), [])
+        units_now, v_now, ccy, mult, classes = _holding_now(now)
+        units = units_now - sum(q for _, q, _ in _in_todays_terms(moved, units_now, mult))
+        if abs(units) <= 1e-9 * max(1.0, abs(units_now)):
+            continue
+        s, s_ccy = price_series(k)
+        ccy = ccy or s_ccy or (moved[0]["currency"] if moved else None)
+        p = _on(s, when) if s is not None else np.nan
+        if pd.isna(p) and units_now:
+            f_now = fx_on(ccy, today)
+            p = v_now / units_now / f_now if f_now else np.nan
+        if pd.isna(p) and moved:
+            per, t_ccy = _traded_price(moved, mult)
+            if pd.notna(per):
+                p, ccy = per, t_ccy
+        f = fx_on(ccy, when)
+        rows.append(dict(account=acct, instrument_key=k, asset_class=now[0]["asset_class"] if now else "Sold since",
+                         units=units, quantity=units / mult, quote_ccy=ccy,
+                         market_value=units * p * f if pd.notna(p) and pd.notna(f) else np.nan))
+    return pd.DataFrame(rows, columns=cols)
+
+
+def month_ends(today: dt.date, months: int = 36) -> list:
+    """The last `months` month-ends before today, oldest first, plus the one before them (the start)."""
+    m = pd.Timestamp(today).to_period("M")
+    return [(m - i).start_time.date() - dt.timedelta(days=1) for i in range(months, -1, -1)]
+
+
+def monthly_history(lines: pd.DataFrame, tx: pd.DataFrame, illiquid: pd.DataFrame, today: dt.date,
+                    price_series, fx_on, as_of=None, history_from=None, months: int = 36,
+                    ill_history: dict = None, ill_flows: dict = None) -> pd.DataFrame:
+    """One row per month-end (and today): liquid, illiquid and net worth values; each month's gain and
+    return (money put in or taken out is not a gain) on the liquid holdings and on net worth; and the money
+    that came in or went out (the change in value that isn't gain)."""
+    ends = month_ends(today, months)
+    points = ends + [today]
+    price_series, fx_on = memoized(price_series, fx_on)
+    ill_history, ill_flows = ill_history or {}, ill_flows or {}
+    snaps = {d: (lines_at(lines, tx, d, today, price_series, fx_on, as_of) if d != today else lines)
+             for d in points}
+    rows = []
+    for i, d in enumerate(points):
+        liq = float(snaps[d]["market_value"].fillna(0).sum())
+        ill = 0.0
+        for r in illiquid.to_dict("records") if illiquid is not None and not illiquid.empty else []:
+            f = fx_on(r["currency"], d)
+            if pd.notna(f):
+                ill += illiquid_value(r.get("item_id"), _num(r.get("net_local")), ill_history, ill_flows, d) * f
+        row = dict(date=d, liquid=liq, illiquid=ill, net_worth=liq + ill, liquid_return=np.nan,
+                   net_worth_return=np.nan, liquid_gain=np.nan, net_worth_gain=np.nan,
+                   liquid_flows=np.nan, net_worth_flows=np.nan)
+        if i:
+            prev = rows[-1]
+            r = liquid_return(snaps[d], tx, points[i - 1], d, price_series, fx_on, as_of, history_from)
+            n = with_illiquid(r, illiquid, fx_on, ill_history, ill_flows, end=d)
+            row.update(liquid_return=r.pct, liquid_gain=r.gain, net_worth_return=n.pct, net_worth_gain=n.gain,
+                       liquid_flows=liq - prev["liquid"] - r.gain,
+                       net_worth_flows=row["net_worth"] - prev["net_worth"] - n.gain)
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def chained(returns) -> Optional[float]:
+    """Compound a run of period returns; None if any is missing."""
+    r = [x for x in returns]
+    if not r or any(x is None or pd.isna(x) for x in r):
+        return None
+    return float(np.prod([1 + x for x in r]) - 1)

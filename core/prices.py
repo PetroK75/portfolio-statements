@@ -23,7 +23,7 @@ def closes(tickers: Tuple[str, ...], start: str) -> pd.DataFrame:
         return pd.DataFrame()
     from datetime import datetime, timezone
     import yfinance as yf
-    df = yf.download(list(tickers), start=start, interval="1d", auto_adjust=False,
+    df = yf.download(list(tickers), start=start, interval="1d", auto_adjust=False, actions=True,
                      progress=False, group_by="column", threads=True)
     if df.empty:
         return pd.DataFrame()
@@ -31,6 +31,18 @@ def closes(tickers: Tuple[str, ...], start: str) -> pd.DataFrame:
     if isinstance(c, pd.Series):
         c = c.to_frame(tickers[0])
     c.index = pd.to_datetime(c.index).tz_localize(None).normalize()
+    # closes are adjusted for splits; the splits themselves let stored history be adjusted too
+    splits = {}
+    if "Stock Splits" in df:
+        sp = df["Stock Splits"]
+        if isinstance(sp, pd.Series):
+            sp = sp.to_frame(tickers[0])
+        sp.index = c.index
+        for t in sp.columns:
+            x = sp[t].dropna()
+            x = x[x > 0]
+            if len(x):
+                splits[t] = {d.date(): float(v) for d, v in x.items()}
     # Yahoo's daily history for some (mostly European) listings lags a day behind its
     # intraday data; top up with the latest intraday price where it is newer.
     try:
@@ -44,8 +56,17 @@ def closes(tickers: Tuple[str, ...], start: str) -> pd.DataFrame:
         pass
     # no forward-fill: a missing day must stay visible so stale prices can be detected
     c = c.sort_index()
+    c.attrs["splits"] = splits
     c.attrs["fetched_at"] = datetime.now(timezone.utc).isoformat()
     return c
+
+
+@st.cache_data(ttl=900, show_spinner="Fetching live prices…")
+def closes_stored(_engine, tickers: Tuple[str, ...], start: str, db_key: str = "") -> pd.DataFrame:
+    """closes() for a long window: the history is kept in the database once final and only the last
+    weeks are downloaded (see core/price_store.py). db_key tells databases apart in the cache."""
+    from core.price_store import stored_closes
+    return stored_closes(_engine, tickers, start, closes)
 
 
 def _official_price(ticker: str, day: pd.Timestamp) -> Optional[float]:

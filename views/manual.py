@@ -32,6 +32,8 @@ st.caption("Revalue any illiquid holding here: either type a **value**, or set a
 from core import marks_ui  # noqa: E402
 
 marks_ui.editor(eng, "marks_ed")
+db.record_valuations(eng)                    # today's values are kept in each holding's history
+marks_ui.history(eng, "val_hist")
 st.divider()
 
 df = db.read_table(eng, db.manual_items)
@@ -74,6 +76,7 @@ if edited is not None and st.button("Save", type="primary"):
     e["intercompany"] = e["intercompany"].fillna(False).astype(bool)
     e["holder"] = e["holder"].map(lambda h: str(h).strip() if isinstance(h, str) and h.strip() else None)
     db.replace_rows(eng, db.manual_items, e)
+    db.record_valuations(eng)
     st.success("Saved.")
     st.rerun()
 

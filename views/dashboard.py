@@ -85,11 +85,13 @@ ccys |= set(ovr["currency"].dropna()) if not ovr.empty and "currency" in ovr els
 ccys |= {("GBP" if c == "GBp" else c) for c in qccy.values() if c}
 # history back to the oldest statement date (value-only holdings are repriced from it), at least ~3 months
 oldest = pd.to_datetime(pos["as_of"]).min() if not pos.empty else pd.Timestamp.today()
-# …and at least back to a year ago, for the year-to-date and last-12-months returns
-from core.period_return import period_starts  # noqa: E402
+# …and at least back 36 months, for the returns and the monthly history (stored once final: see price_store)
+from core.period_return import month_ends, period_starts  # noqa: E402
+HISTORY_MONTHS = 36
 _starts = period_starts(dt.date.today())
+_ends = month_ends(dt.date.today(), HISTORY_MONTHS)
 _tx_all = db.all_transactions(eng)
-_since = pd.Timestamp(min(_starts.values()))
+_since = pd.Timestamp(min(list(_starts.values()) + [_ends[0]]))
 _tx_win = _tx_all[pd.to_datetime(_tx_all["trade_date"]) > _since] if not _tx_all.empty else _tx_all
 # holdings sold in the period need their prices too
 _sold = tuple(sorted({t for k in (set(_tx_win["instrument_key"].dropna()) if not _tx_win.empty else set()) - held
@@ -97,7 +99,8 @@ _sold = tuple(sorted({t for k in (set(_tx_win["instrument_key"].dropna()) if not
                       and not automap.option_parts(k)} - set(mapped)))
 ccys |= set(_tx_win["currency"].dropna()) if not _tx_win.empty else set()
 start = min(oldest - pd.Timedelta(days=7), _since - pd.Timedelta(days=10))
-closes = prices.closes(mapped + _sold + prices.needed_fx(ccys, rep), start.strftime("%Y-%m-%d"))
+closes = prices.closes_stored(eng, mapped + _sold + prices.needed_fx(ccys, rep), start.strftime("%Y-%m-%d"),
+                               db_key=eng.url.render_as_string(hide_password=True))
 
 vp = value_positions(pos, tmap, ovr, rep, closes, qccy, option_marks=marks)
 vp_all = vp                                   # before the entity filter: IRR follows shares across all accounts
@@ -114,6 +117,7 @@ if _entities:
         view = st.selectbox("View", [CONSOLIDATED, PERSONAL] + _entities, key="entity_view",
                             help="Consolidated adds everything up and leaves out balances between you and your "
                                  "company (they cancel out).")
+ENTITY_VIEW = view                            # `view` is reused for tables further down
 _ic = manual["intercompany"].eq(True) if "intercompany" in manual else pd.Series(False, index=manual.index)
 if view == CONSOLIDATED:
     manual = manual[~_ic]
@@ -139,6 +143,21 @@ _flows = pd.concat([x for x in (_ill, _fl[["label", "currency", "amount"]] if no
                     if x is not None and not x.empty], ignore_index=True) if (not _ill.empty or not _fl.empty) else None
 _rates = {c: fx_points(c, rep, closes)[0] for c in set(manual.get("currency", []))}
 il_all = dashframe.illiquid(manual, _flows, _rates)
+
+# illiquid holdings over time: their valuation history and dated payments in / money back
+_ill_hist, _ill_flows = {}, {}
+if not il_all.empty:
+    _vh = db.read_table(eng, db.valuation_history)
+    for r in _vh.sort_values("valued_on").itertuples() if not _vh.empty else []:
+        _ill_hist.setdefault(int(r.item_id), []).append((pd.Timestamp(r.valued_on).date(), float(r.value)))
+    _norm = lambda x: " ".join(str(x).split()).upper()  # noqa: E731
+    _item_of = {(_norm(n), str(c).upper()): i for n, c, i in zip(il_all["name"], il_all["currency"], il_all["item_id"])}
+    _dated = [x for x in ((_pay[_pay["category"] == ILLIQUID] if not _pay.empty else None),
+                          (_fl if not _fl.empty else None)) if x is not None and not x.empty]
+    for f in pd.concat(_dated, ignore_index=True).itertuples() if _dated else []:
+        i = _item_of.get((_norm(f.label), str(f.currency).upper()))
+        if i is not None and pd.notna(f.trade_date) and pd.notna(f.amount):
+            _ill_flows.setdefault(i, []).append((pd.Timestamp(f.trade_date).date(), float(f.amount)))
 
 with st.sidebar:
     accounts = sorted(df_all["account"].dropna().unique()) if not df_all.empty else []
@@ -369,36 +388,64 @@ with mv_tab:
             st.caption("Amounts are hidden — press **Show amounts** at the top to see them.")
 
 # ---------- year to date and last 12 months (see core/period_return.py for the method) ----------
-def _period_returns() -> dict:
-    from core.period_return import liquid_return, with_illiquid
+_div = {k: float(d or 1.0) for k, d in zip(tmap.get("instrument_key", []), tmap.get("price_divisor", []))}
+
+
+def _price_series(k):
+    """Daily closes of a holding in its quote currency (pence quotes in pounds), or (None, None)."""
+    t = tick_of.get(k)
+    if not t or t == automap.NO_PRICE or t not in closes.columns or not closes[t].notna().any():
+        return None, None
+    qc, d = qccy.get(t), _div.get(k, 1.0)
+    if not qc and t.endswith(".L"):
+        qc = "GBp"
+    if qc == "GBp":
+        qc, d = "GBP", 100.0
+    return closes[t] / d, (qc.upper() if qc else None)
+
+
+def _fx(c, d):
     from core.portfolio import fx_on as _fx_on
+    return _fx_on(c, rep, closes, pd.Timestamp(d))
+
+
+_as_of = (pos.assign(a=pos["account_name"].fillna(pos["account_ref"]).astype(str))
+          .groupby("a")["as_of"].max().map(lambda x: pd.Timestamp(x).date()).to_dict()) if not pos.empty else {}
+_first = (_tx_all.assign(a=_tx_all["account_name"].astype(str)).groupby("a")["trade_date"].min()
+          .map(lambda x: pd.Timestamp(x).date()).to_dict()) if not _tx_all.empty else {}
+_hist_from = {a: _first.get(a, _as_of.get(a)) for a in (set(df["account"].astype(str)) if not df.empty else set())}
+
+
+def _period_returns() -> dict:
+    """{ytd|ltm: (liquid return, net worth return, {liquid|net_worth: (start, money in/out, gain, end)})}.
+    The change in value splits into money put in or taken out and the gain."""
+    from core.period_return import illiquid_value, lines_at, liquid_return, memoized, with_illiquid
     if df.empty:
         return {}
-    div = {k: float(d or 1.0) for k, d in zip(tmap.get("instrument_key", []), tmap.get("price_divisor", []))}
-
-    def price_series(k):
-        t = tick_of.get(k)
-        if not t or t == automap.NO_PRICE or t not in closes.columns or not closes[t].notna().any():
-            return None, None
-        qc, d = qccy.get(t), div.get(k, 1.0)
-        if not qc and t.endswith(".L"):
-            qc = "GBp"
-        if qc == "GBp":
-            qc, d = "GBP", 100.0
-        return closes[t] / d, (qc.upper() if qc else None)
-
-    fx = lambda c, d: _fx_on(c, rep, closes, pd.Timestamp(d))  # noqa: E731
-    as_of = (pos.assign(a=pos["account_name"].fillna(pos["account_ref"]).astype(str))
-             .groupby("a")["as_of"].max().map(lambda x: pd.Timestamp(x).date()).to_dict()) if not pos.empty else {}
-    first = (_tx_all.assign(a=_tx_all["account_name"].astype(str)).groupby("a")["trade_date"].min()
-             .map(lambda x: pd.Timestamp(x).date()).to_dict()) if not _tx_all.empty else {}
-    accts = set(df["account"].astype(str))
-    hist = {a: first.get(a, as_of.get(a)) for a in accts}
+    (price_series, fx), as_of, hist = memoized(_price_series, _fx), _as_of, _hist_from
+    today = dt.date.today()
+    liq_end = float(df["market_value"].fillna(0).sum())
     out = {}
     for name, start_d in _starts.items():
-        liq_r = liquid_return(df, _tx_all, start_d, dt.date.today(), price_series, fx, as_of=as_of, history_from=hist)
-        out[name] = (liq_r, with_illiquid(liq_r, il_all, fx))
+        liq_r = liquid_return(df, _tx_all, start_d, today, price_series, fx, as_of=as_of, history_from=hist)
+        nw_r = with_illiquid(liq_r, il_all, fx, _ill_hist, _ill_flows)
+        liq_start = float(lines_at(df, _tx_all, start_d, today, price_series, fx, as_of)["market_value"]
+                          .fillna(0).sum())
+        ill_start = ill_end = 0.0
+        for r in il_all.to_dict("records") if not il_all.empty else []:
+            f0, f1 = fx(r["currency"], start_d), fx(r["currency"], today)
+            if pd.notna(f0) and pd.notna(f1):
+                ill_start += illiquid_value(r.get("item_id"), float(r["net_local"] or 0), _ill_hist, _ill_flows,
+                                            start_d) * f0
+                ill_end += illiquid_value(r.get("item_id"), float(r["net_local"] or 0), _ill_hist, _ill_flows,
+                                          today) * f1
+        parts = {"liquid": (liq_start, liq_end - liq_start - liq_r.gain, liq_r.gain, liq_end),
+                 "net_worth": (liq_start + ill_start, liq_end + ill_end - liq_start - ill_start - nw_r.gain,
+                               nw_r.gain, liq_end + ill_end)}
+        out[name] = (liq_r, nw_r, parts)
     return out
+
+
 
 
 try:
@@ -406,6 +453,137 @@ try:
 except Exception as e:                       # a return figure must never stop the page
     period = {}
     print(f"period returns failed: {e!r}")
+
+
+def _monthly() -> pd.DataFrame:
+    """Month-end values and monthly returns for the last 36 months, kept until data, prices or view change."""
+    from core.period_return import monthly_history
+    if df.empty:
+        return pd.DataFrame()
+    key = (db.data_version(), id(eng), rep, dt.date.today(), ENTITY_VIEW, tuple(sorted(sel_accounts)),
+           round(float(df["market_value"].sum())), round(float(il_all["net"].sum())) if not il_all.empty else 0)
+    memo = st.session_state.get("_monthly_memo")
+    if memo and memo[0] == key:
+        return memo[1]
+    out = monthly_history(df, _tx_all, il_all, dt.date.today(), _price_series, _fx, _as_of, _hist_from,
+                          months=HISTORY_MONTHS, ill_history=_ill_hist, ill_flows=_ill_flows)
+    st.session_state["_monthly_memo"] = (key, out)
+    return out
+
+
+def monthly_section(which: str):
+    """Chart of the month-end values and a table of monthly returns. which: 'net_worth' or 'liquid'."""
+    from core.period_return import chained
+    try:
+        h = _monthly()
+    except Exception as e:                   # history must never stop the page
+        print(f"monthly history failed: {e!r}")
+        return
+    if h.empty or len(h) < 2:
+        return
+    rcol = "net_worth_return" if which == "net_worth" else "liquid_return"
+    st.markdown(f"##### The last {HISTORY_MONTHS} months")
+    r = h[rcol].iloc[1:]
+    three = chained(r)
+    years = (pd.Timestamp(h["date"].iloc[-1]) - pd.Timestamp(h["date"].iloc[0])).days / 365.25
+    c = st.columns(4)
+    c[0].metric(f"{HISTORY_MONTHS} months, per year", pct((1 + three) ** (1 / years) - 1) if three is not None and years else "—",
+                f"{pct(three)} in all" if three is not None else None, delta_color="off",
+                help="Monthly returns compounded (each month's money put in or taken out is not a gain), "
+                     f"from {h['date'].iloc[0]:%d %b %Y} to today.")
+    best, worst = r.max(), r.min()
+    if pd.notna(best):
+        c[1].metric("Best month", pct(best), f"{h.loc[r.idxmax(), 'date']:%b %Y}", delta_color="off")
+        c[2].metric("Worst month", pct(worst), f"{h.loc[r.idxmin(), 'date']:%b %Y}", delta_color="off")
+    from plotly.subplots import make_subplots
+    gcol, fcol = f"{which}_gain", f"{which}_flows"
+    hh = h.assign(date=pd.to_datetime(h["date"]))
+    n_rows = 3 if SHOW else 2
+    fig = make_subplots(rows=n_rows, cols=1, shared_xaxes=True, vertical_spacing=0.07,
+                        row_heights=[0.5, 0.2, 0.3] if SHOW else [0.6, 0.4],
+                        subplot_titles=(("Month-end value", "Money put in (+) or taken out (−)", "Monthly return")
+                                        if SHOW else ("Growth of 100 (amounts hidden)", "Monthly return")))
+    if SHOW:
+        names = {"net_worth": "Net worth", "liquid": "Liquid", "illiquid": "Illiquid"}
+        for col in {"net_worth": ["net_worth", "liquid", "illiquid"], "liquid": ["liquid"]}[which]:
+            fig.add_trace(go.Scatter(x=hh["date"], y=hh[col] / 1000, name=names[col], mode="lines+markers",
+                                     hovertemplate="%{x|%b %Y}: " + sym + "%{y:,.0f}k<extra>" + names[col]
+                                                   + "</extra>"), row=1, col=1)
+        fig.add_trace(go.Bar(x=hh["date"], y=hh[fcol] / 1000, name="Money in / out", marker_color="#7b8794",
+                             showlegend=False, hovertemplate="%{x|%b %Y}: " + sym + "%{y:,.0f}k put in (−: taken out)"
+                                                             "<extra></extra>"), row=2, col=1)
+        fig.update_yaxes(title_text=f"{sym}k", tickformat=",.0f", row=1, col=1)
+        fig.update_yaxes(title_text=f"{sym}k", tickformat=",.0f", row=2, col=1)
+    else:
+        g = (1 + hh[rcol].fillna(0)).cumprod() * 100
+        fig.add_trace(go.Scatter(x=hh["date"], y=g, name="Growth of 100", mode="lines+markers",
+                                 hovertemplate="%{x|%b %Y}: %{y:.1f}<extra></extra>"), row=1, col=1)
+    rr = hh.iloc[1:]
+    custom = (rr[gcol] / 1000).round(0).fillna(0) if SHOW else None
+    fig.add_trace(go.Bar(x=rr["date"], y=rr[rcol], name="Return",
+                         marker_color=["#2e9e5b" if v >= 0 else "#d1495b" for v in rr[rcol].fillna(0)],
+                         customdata=custom,
+                         hovertemplate="%{x|%b %Y}: %{y:+.1%}" + (" (" + sym + "%{customdata:,.0f}k gain)"
+                                                                  if SHOW else "") + "<extra></extra>",
+                         showlegend=False), row=n_rows, col=1)
+    fig.update_yaxes(tickformat=".0%", row=n_rows, col=1)
+    fig.update_layout(height=640 if SHOW else 520, margin=dict(t=40, b=0), separators=".'", barmode="overlay",
+                      legend=dict(orientation="h", y=-0.08))
+    st.plotly_chart(fig)
+    # monthly returns: one row per year, a column per month and the year compounded
+    m = h.iloc[1:][["date", rcol]].copy()
+    m["date"] = pd.to_datetime(m["date"])
+    last = m["date"].iloc[-1]
+    m["year"], m["month"] = m["date"].dt.year, m["date"].dt.strftime("%b")
+    m.loc[m.index[-1], "month"] = last.strftime("%b") + (" (to date)" if not last.is_month_end else "")
+    months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    grid = []
+    for y, g in m.groupby("year"):
+        row = {"Year": str(y)}
+        for mo in months:
+            v = g[g["month"].str.startswith(mo)][rcol]
+            row[mo] = pct(v.iloc[0]) if len(v) and pd.notna(v.iloc[0]) else ""
+        yr = chained(g[rcol]) if len(g) else None
+        row["Year (compounded)"] = pct(yr) if yr is not None else "—"
+        grid.append(row)
+    st.dataframe(pd.DataFrame(grid).sort_values("Year", ascending=False), hide_index=True)
+    caveats = []
+    short = sorted(a for a, d in _hist_from.items() if d is not None and pd.Timestamp(d) > pd.Timestamp(h["date"].iloc[0]))
+    if short:
+        caveats.append(f"{len(short)} account(s) have statements starting later, so before that their holdings "
+                       "count as on their first statement")
+    caveats.append("cash is rebuilt from the amounts on your statements")
+    if which == "net_worth":
+        caveats.append("illiquid holdings use their valuation history (Other holdings → Valuation history); "
+                       "before their first value, what was paid in")
+    st.caption("Holdings at each month-end are rebuilt from today's and the trades since; money in / out is the "
+               "change in value that isn't gain (deposits, withdrawals, payments in or out) and doesn't count "
+               "in the returns; "
+               + "; ".join(caveats) + ".",
+               help=("Statements start later for: " + ", ".join(
+                   f"{a} ({_hist_from[a]:%b %Y})" for a in short) + ".") if short else None)
+
+
+def period_breakdown(parts_of=("net_worth", "liquid")):
+    """Start value + money in / out + gain = end value, for year to date and the last 12 months."""
+    if not period:
+        return
+    names = {"net_worth": "Net worth", "liquid": "Liquid"}
+    rows = []
+    for part in parts_of:
+        for name, label in [("ytd", "year to date"), ("ltm", "last 12 months")]:
+            got = period.get(name)
+            if not got:
+                continue
+            start_v, flows, gain, end_v = got[2][part]
+            r = got[1 if part == "net_worth" else 0]
+            rows.append({"": f"{names[part]}, {label}", "start": money(start_v), "money in / out": money(flows),
+                         "gain": money(gain), "end": money(end_v), "return": pct(r.pct) if r.pct is not None else "—",
+                         "from": f"{r.start:%d %b %Y}"})
+    if rows:
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        st.caption("Change in value = money put in or taken out (deposits, withdrawals, payments in or out: not "
+                   "a gain) + gain. The return is the gain on what was invested over the period.")
 
 
 def period_metrics(cols, which: int, prefix: str = ""):
@@ -419,7 +597,7 @@ def period_metrics(cols, which: int, prefix: str = ""):
                    help=f"Gain since {r.start:%d %b %Y} in {base}, net of money put in or taken out, and the return "
                         "on what was invested (Modified Dietz). Holdings at the start are rebuilt from today's and "
                         "the trades since; cash counts at today's balance"
-                        + ("; illiquid holdings at their current valuation (only currency moves count)"
+                        + ("; illiquid holdings from their valuation history, payments in and out not counted as gain"
                            if which else "") + ".")
 
 
@@ -503,6 +681,8 @@ with tabs[0]:
             period_metrics(c[:2], 0)
             with c[2]:
                 period_note()
+            period_breakdown(("liquid",))
+        monthly_section("liquid")
 
         liquid_day_pct = day / day_base if day_base else None
         liquid_mtd_pct = mtd / mtd_base if mtd_base else None
@@ -985,6 +1165,9 @@ with nw_tab:
         period_metrics(c[2:4], 0, "Liquid: ")
         with c[4]:
             period_note()
+        period_breakdown(("net_worth", "liquid"))
+    if not df.empty:
+        monthly_section("net_worth")
 
     if not df.empty:
         with st.container(border=True):

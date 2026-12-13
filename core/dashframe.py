@@ -208,7 +208,8 @@ def illiquid(manual: pd.DataFrame, flows: pd.DataFrame, rates_to_base: Dict[str,
         d_out = dist.get((k, ccy), 0.0)
         vd = pd.Timestamp(r.valued_on).date() if pd.notna(r.valued_on) else None
         age = (today - vd).days if vd else None
-        rows.append(dict(category=_category(r.label, holder, scheme), name=r.label, account=holder or "Other",
+        rows.append(dict(item_id=getattr(r, "id", None),
+                         category=_category(r.label, holder, scheme), name=r.label, account=holder or "Other",
                          currency=ccy, tax_scheme=scheme, gross_local=val, net_local=val, fx_to_base=fx,
                          gross=val * fx, net=val * fx, debt_base=0.0, paid_in=p_in, distributions=d_out,
                          paid_in_base=(p_in or 0) * fx, distributions_base=d_out * fx,
