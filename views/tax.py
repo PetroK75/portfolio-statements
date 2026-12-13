@@ -68,10 +68,14 @@ pos = db.current_positions(eng)
 tx = db.all_transactions(eng)
 lots = db.read_table(eng, db.opening_lots)
 wrappers = db.account_wrappers(eng)
+company_sales = db.read_table(eng, db.company_sales)
+_acc = db.accounts_overview(eng)
+company_accounts = set(_acc.loc[_acc["owner"].fillna("").astype(str).str.strip() != "", "account_id"]) \
+    if not _acc.empty and "owner" in _acc else set()
 
 # ------------------------------------------------------------------ compute
 rep, years = None, []
-if not (tx.empty and lots.empty):
+if not (tx.empty and lots.empty and company_sales.empty):
     from core.lots import currencies as lot_ccys
     ccys = tuple(sorted((set(tx.get("currency", pd.Series(dtype=str)).dropna()) | lot_ccys(lots)) - {"GBP"}))
     first = pd.to_datetime(tx["trade_date"]).min() if not tx.empty else pd.Timestamp("2017-01-01")
@@ -90,7 +94,8 @@ if not (tx.empty and lots.empty):
     if _memo and _memo[0] == _key:
         rep = _memo[1]
     else:
-        rep = build(tx, pos, lots, wrappers, rates, commissions=comm)
+        rep = build(tx, pos, lots, wrappers, rates, commissions=comm, company_sales=company_sales,
+                    company_accounts=company_accounts)
         st.session_state["_tax_memo"] = (_key, rep)
     years = tax_years(rep)
 
@@ -199,6 +204,18 @@ else:
         with st.expander(f"Options still open ({len(rep.options_open)}) — not taxed until closed"):
             show(rep.options_open)
 
+    co = rep.company[rep.company["tax_year"] == year].drop(columns=["tax_year"]) if not rep.company.empty \
+        else pd.DataFrame()
+    if not co.empty:
+        cy = rep.company_years.get(year, {})
+        st.markdown(f"##### Sales to your company  ·  net {gbp(cy.get('gains', 0) + cy.get('losses', 0))}"
+                    f"  ·  counted {gbp(cy.get('counted', 0))}")
+        st.caption("Sales to a company you control are between connected persons: a loss on one is only set "
+                   "against gains on sales to the same company (this year, then later years), never against your "
+                   f"other gains. Losses carried forward: {gbp(cy.get('losses_cf', 0))}. Market value applies to "
+                   "these sales: check the figures with your adviser.")
+        show(co)
+
     cm = rep.commissions[rep.commissions["tax_year"] == year].drop(columns=["tax_year"]) \
         if not rep.commissions.empty else pd.DataFrame()
     st.markdown(f"##### Commissions (from Payments)  ·  {gbp(b['Commissions (from Payments)'])}")
@@ -237,6 +254,60 @@ else:
         show(pools.sort_values("security") if not pools.empty else pools)
 
 # ------------------------------------------------------------------ settings
+with st.expander("🏢  Sales to your company"):
+    st.caption("Assets you sold to a company you control. For a security in your statements pick "
+               "it under **security**: its cost comes from your purchases or opening lot, and anything after the sale "
+               "date (such as a takeover paid into your account) is the company's. For anything else (a painting, "
+               "shares in a private company) enter its **cost** and the date you acquired it. Amounts in £.")
+    from core.ui import amount_editor  # noqa: E402
+    known = {}
+    for df_, col in ((pos, "description"), (tx, "symbol")):
+        if not df_.empty:
+            for r in df_.dropna(subset=["instrument_key"]).drop_duplicates("instrument_key").itertuples():
+                known.setdefault(r.instrument_key, str(getattr(r, col) or r.instrument_key))
+    cs_cols = ["id", "sold_on", "asset", "instrument_key", "company", "proceeds_gbp", "cost_gbp", "acquired_on", "notes"]
+    cs_view = company_sales.reindex(columns=cs_cols) if not company_sales.empty else pd.DataFrame(columns=cs_cols)
+    for c_ in ("sold_on", "acquired_on"):
+        cs_view[c_] = pd.to_datetime(cs_view[c_]).dt.date
+    cs_ed = amount_editor(
+        cs_view, ["proceeds_gbp", "cost_gbp"], num_rows="dynamic", hide_index=True, width="stretch", key="company_sales_ed",
+        column_order=["sold_on", "asset", "instrument_key", "company", "proceeds_gbp", "cost_gbp", "acquired_on", "notes"],
+        column_config={
+            "sold_on": st.column_config.DateColumn("sold on", required=True, format="DD/MM/YYYY"),
+            "asset": st.column_config.TextColumn("asset", required=True),
+            "instrument_key": st.column_config.SelectboxColumn(
+                "security (if in your statements)", options=sorted(known, key=lambda k: known[k].upper()),
+                format_func=lambda k: str(known.get(k, k))),
+            "company": st.column_config.TextColumn("company", required=True),
+            "proceeds_gbp": st.column_config.NumberColumn("price £", required=True, format="accounting"),
+            "cost_gbp": st.column_config.NumberColumn("cost £", format="accounting",
+                                                      help="Blank for a security in your statements"),
+            "acquired_on": st.column_config.DateColumn("acquired", format="DD/MM/YYYY"),
+        })
+    if cs_ed is not None and st.button("Save sales", type="primary"):
+        db.replace_rows(eng, db.company_sales, cs_ed)
+        st.success("Saved.")
+        st.rerun()
+    up_cs = st.file_uploader("Or add them from a CSV (sold_on, asset, company, proceeds_gbp, and optionally "
+                             "instrument_key, cost_gbp, acquired_on, notes)", type=["csv"], key="company_sales_up")
+    if up_cs is not None:
+        new = pd.read_csv(up_cs)
+        miss = {"sold_on", "asset", "company", "proceeds_gbp"} - set(new.columns)
+        if miss:
+            st.error("Missing column(s): " + ", ".join(sorted(miss)))
+        else:
+            new = new.reindex(columns=cs_cols[1:])
+            for c_ in ("sold_on", "acquired_on"):
+                new[c_] = pd.to_datetime(new[c_], dayfirst=True, errors="coerce").dt.date
+            have = {(str(a).strip().lower(), d) for a, d in zip(cs_view["asset"], cs_view["sold_on"])}
+            add = new[[(str(a).strip().lower(), d) not in have for a, d in zip(new["asset"], new["sold_on"])]]
+            st.write(f"{len(add)} new row(s), {len(new) - len(add)} already saved.")
+            show(add)
+            if len(add) and st.button(f"Add {len(add)} sale(s)", type="primary"):
+                db.replace_rows(eng, db.company_sales, pd.concat([cs_view, add], ignore_index=True))
+                st.success("Added.")
+                st.rerun()
+
 with st.expander("⚙️  Accounts and opening lots"):
     st.markdown("##### Accounts")
     st.caption("ISA, SIPP and other exempt accounts are left out of the tax figures. Set each account's "

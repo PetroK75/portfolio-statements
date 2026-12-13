@@ -9,8 +9,8 @@ from typing import Dict, List
 import pandas as pd
 
 from core.automap import option_parts
-from core.tax import (Disposal, OptionFlow, Trade, YearSummary, gbp_rate, losses_carried_forward, match_options,
-                      match_security, summarise, tax_year, to_gbp)
+from core.tax import (Disposal, MatchPart, OptionFlow, Trade, YearSummary, gbp_rate, losses_carried_forward,
+                      match_options, match_security, summarise, tax_year, to_gbp)
 
 GILT = __import__("re").compile(r"\bTREASURY\b.*\bGILT\b", __import__("re").I)
 INCOME_TYPES = {"dividend": "Dividends", "withholding_tax": "Foreign tax withheld", "interest": "Interest"}
@@ -34,6 +34,8 @@ class TaxReport:
     commissions: pd.DataFrame = field(default_factory=pd.DataFrame)     # payments labelled 'commission', in £
     commission_years: Dict[str, float] = field(default_factory=dict)    # tax year -> total (negative = cost)
     totals: dict = field(default_factory=dict)                          # tax year -> shares + options YearSummary
+    company: pd.DataFrame = field(default_factory=pd.DataFrame)         # sales to a company you control
+    company_years: Dict[str, dict] = field(default_factory=dict)        # tax year -> connected-sale working
 
 
 def _d(x) -> date:
@@ -41,9 +43,13 @@ def _d(x) -> date:
 
 
 def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFrame,
-          wrappers: pd.DataFrame, rates: Dict[str, pd.Series], commissions: pd.DataFrame = None) -> TaxReport:
+          wrappers: pd.DataFrame, rates: Dict[str, pd.Series], commissions: pd.DataFrame = None,
+          company_sales: pd.DataFrame = None, company_accounts: set = None) -> TaxReport:
     """commissions: payments you've categorised 'commission' (account_id, trade_date, currency,
-    amount, label, account_name); set against capital gains in the tax year they were paid."""
+    amount, label, account_name); set against capital gains in the tax year they were paid.
+    company_sales: assets you sold to a company you control (see db.company_sales). They're connected-person
+    disposals: a loss on one is only set against gains on sales to the same company.
+    company_accounts: ids of accounts a company owns; left out (the company pays corporation tax)."""
     rep = TaxReport()
     tx = transactions.copy() if not transactions.empty else pd.DataFrame(
         columns=["account_id", "trade_date", "tx_type", "instrument_key", "quantity", "amount", "currency", "symbol"])
@@ -60,6 +66,36 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
                 commissions = commissions[~commissions["account_id"].isin(exempt)]
             if not positions.empty:
                 positions = positions[~positions["account_id"].isin(exempt)]
+
+    # leave out accounts a company you own holds
+    if company_accounts:
+        own = set(company_accounts) & set(tx["account_id"]) | (set(company_accounts) & set(positions["account_id"])
+                                                              if not positions.empty else set())
+        if own:
+            rep.notes.append(f"{len(own)} account(s) owned by your company are excluded (corporation tax, not yours).")
+            tx = tx[~tx["account_id"].isin(own)]
+            if commissions is not None and not commissions.empty:
+                commissions = commissions[~commissions["account_id"].isin(own)]
+            if not positions.empty:
+                positions = positions[~positions["account_id"].isin(own)]
+
+    # assets sold to your company: a security in your statements is disposed of on the sale date at the agreed
+    # price, and what happens to it afterwards (e.g. a takeover paid into your account) is the company's
+    linked, unlinked_sales = {}, []
+    for r in (company_sales.itertuples() if company_sales is not None and not company_sales.empty else []):
+        key = r.instrument_key if isinstance(r.instrument_key, str) and r.instrument_key.strip() else None
+        if key:
+            linked.setdefault(key, (_d(r.sold_on), float(r.proceeds_gbp), str(r.company), str(r.asset)))
+        else:
+            unlinked_sales.append(r)
+    if linked and not tx.empty:
+        later = [(k in linked and pd.notna(d) and _d(d) > linked[k][0])
+                 for k, d in zip(tx["instrument_key"], tx["trade_date"])]
+        later = pd.Series(later, index=tx.index, dtype=bool)
+        if later.any():
+            rep.notes.append(f"{int(later.sum())} transaction(s) after a sale to your company are the company's and "
+                             "are left out (e.g. a takeover paid into your account).")
+            tx = tx[~later]
 
     missing_fx = set()
 
@@ -184,8 +220,8 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
             q = r.quantity if pd.notna(r.quantity) and r.quantity else None
             if q is None and xfer_qty.get(r.instrument_key):   # quantity of the transfer in
                 q = float(xfer_qty[r.instrument_key])
-            if q is None and len(tko) and r.instrument_key in set(tko["instrument_key"]):
-                q = 1.0     # a cash takeover disposes of the whole holding: the share count doesn't matter
+            if q is None and ((len(tko) and r.instrument_key in set(tko["instrument_key"])) or r.instrument_key in linked):
+                q = 1.0     # a cash takeover or a sale of the whole holding: the share count doesn't matter
             if q is None:   # infer: later sales + still held - bought in the statements
                 sold = sum(t.qty for t in disp.get(r.instrument_key, []))
                 bought = sum(t.qty for t in acq.get(r.instrument_key, []))
@@ -220,6 +256,15 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
         disp[r.instrument_key].append(Trade(d, q, v, "takeover (whole holding)", ccy=r.currency or "GBP",
                                             amount_ccy=abs(r.amount), fx=gbp_rate(r.currency, d, rates)))
 
+    for key, (d, proceeds, company, asset) in linked.items():
+        q = sum(t.qty for t in acq.get(key, []) if t.date <= d) - sum(t.qty for t in disp.get(key, []) if t.date <= d)
+        rep.names.setdefault(key, asset)
+        if q <= 1e-9:
+            rep.notes.append(f"{asset}: sold to {company} on {d:%d %b %Y} but no shares known before it — add an "
+                             "opening lot (date, cost) for them.")
+            continue
+        disp[key].append(Trade(d, q, proceeds, f"sale to {company}", ccy="GBP", amount_ccy=proceeds, fx=1.0))
+
     lot_keys = set(lots["instrument_key"].dropna()) if not lots.empty else set()
     needed = [xfer_name[k] for k in xfer_qty if k not in lot_keys]
     if needed:
@@ -237,6 +282,57 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
                 rep.notes.append(f"{rep.names.get(sec, sec)}: {d.unmatched_qty:g} sold on {d.date:%d %b %Y} with no "
                                  "known acquisition — cost missing (add an opening lot).")
     rep.disposals.sort(key=lambda d: (d.date, d.security))
+
+    # ---- sales to your company: kept apart (connected-person rule)
+    conn = []
+    for dsp in rep.disposals:
+        if dsp.security in linked and dsp.date == linked[dsp.security][0]:
+            first = min((t.date for t in acq.get(dsp.security, []) if t.date <= dsp.date), default=None)
+            conn.append((dsp, linked[dsp.security][2], linked[dsp.security][3], first))
+    rep.disposals = [x for x in rep.disposals if not any(x is c[0] for c in conn)]
+    for r in unlinked_sales:
+        d, proceeds = _d(r.sold_on), float(r.proceeds_gbp)
+        cost = float(r.cost_gbp) if r.cost_gbp is not None and pd.notna(r.cost_gbp) else None
+        acquired = _d(r.acquired_on) if r.acquired_on is not None and pd.notna(r.acquired_on) else None
+        if cost is None:
+            rep.notes.append(f"{r.asset}: sale to {r.company} has no cost entered — counted at nil cost.")
+        key = f"company-sale:{r.id}"
+        rep.names[key] = str(r.asset)
+        conn.append((Disposal(key, d, 1.0, proceeds, cost or 0.0,
+                              parts=[MatchPart("cost entered", 1.0, cost or 0.0, str(r.asset), acq_date=acquired)],
+                              trades=[Trade(d, 1.0, proceeds, f"sale to {r.company}", ccy="GBP", amount_ccy=proceeds,
+                                            fx=1.0)]),
+                     str(r.company), str(r.asset), acquired))
+    rows = []
+    for dsp, company, asset, acquired in sorted(conn, key=lambda c: c[0].date):
+        rows.append({"tax_year": dsp.tax_year, "date": dsp.date, "asset": asset, "company": company,
+                     "acquired": acquired, "proceeds £": round(dsp.proceeds, 2), "allowable cost £": round(dsp.cost, 2),
+                     "gain/loss £": round(dsp.gain, 2)})
+    rep.company = pd.DataFrame(rows, columns=["tax_year", "date", "asset", "company", "acquired", "proceeds £",
+                                              "allowable cost £", "gain/loss £"])
+    # per company: its losses only reduce gains on sales to it (this year, then later years)
+    bf = defaultdict(float)
+    for yr in sorted(set(rep.company["tax_year"])):
+        w = {"disposals": 0, "gains": 0.0, "losses": 0.0, "losses_bf": 0.0, "used": 0.0, "counted": 0.0,
+             "losses_cf": 0.0}
+        g_yr = rep.company[rep.company["tax_year"] == yr]
+        for company, g in g_yr.groupby("company"):
+            gains = float(g.loc[g["gain/loss £"] > 0, "gain/loss £"].sum())
+            losses = float(g.loc[g["gain/loss £"] < 0, "gain/loss £"].sum())
+            w["disposals"] += len(g)
+            w["gains"] += gains
+            w["losses"] += losses
+            w["losses_bf"] += bf[company]
+            net = gains + losses
+            if net > 0:
+                used = min(bf[company], net)
+                bf[company] -= used
+                w["used"] += used
+                w["counted"] += net - used
+            else:
+                bf[company] += -net
+        w["losses_cf"] = sum(bf.values())
+        rep.company_years[yr] = w
     rep.years = summarise(rep.disposals)
 
     # ---- commissions you've labelled on the Payments page: allowable costs against gains
@@ -253,11 +349,12 @@ def build(transactions: pd.DataFrame, positions: pd.DataFrame, lots: pd.DataFram
                                                   "amount_ccy", "fx", "gbp"])
     rep.commission_years = rep.commissions.groupby("tax_year")["gbp"].sum().to_dict() if crow else {}
 
-    for yr in sorted(set(rep.years) | set(rep.option_years) | set(rep.commission_years)):
-        sh, op = rep.years.get(yr), rep.option_years.get(yr, {})
-        rep.totals[yr] = YearSummary(yr, disposals=(sh.disposals if sh else 0) + op.get("flows", 0),
+    for yr in sorted(set(rep.years) | set(rep.option_years) | set(rep.commission_years) | set(rep.company_years)):
+        sh, op, cy = rep.years.get(yr), rep.option_years.get(yr, {}), rep.company_years.get(yr, {})
+        rep.totals[yr] = YearSummary(yr, disposals=(sh.disposals if sh else 0) + op.get("flows", 0)
+                                     + cy.get("disposals", 0),
                                      proceeds=sh.proceeds if sh else 0.0, cost=sh.cost if sh else 0.0,
-                                     gains=(sh.gains if sh else 0.0) + op.get("gains", 0.0),
+                                     gains=(sh.gains if sh else 0.0) + op.get("gains", 0.0) + cy.get("counted", 0.0),
                                      losses=(sh.losses if sh else 0.0) + op.get("losses", 0.0),
                                      commissions=rep.commission_years.get(yr, 0.0))
     rep.losses = losses_carried_forward(rep.totals)
@@ -379,6 +476,11 @@ def workbook(rep: TaxReport, year: str) -> bytes:
         ("Options: positions closed", o.get("flows", 0)), ("Options: gains £", round(o.get("gains", 0), 2)),
         ("Options: losses £", round(o.get("losses", 0), 2)), ("Options: net £", round(o.get("net", 0), 2)),
         ("Commissions (from Payments) £", round(rep.commission_years.get(year, 0.0), 2)),
+        ("Sales to your company: gains £", round(rep.company_years.get(year, {}).get("gains", 0.0), 2)),
+        ("Sales to your company: losses £", round(rep.company_years.get(year, {}).get("losses", 0.0), 2)),
+        ("Sales to your company: net gain counted £", round(rep.company_years.get(year, {}).get("counted", 0.0), 2)),
+        ("Sales to your company: losses carried forward £",
+         round(rep.company_years.get(year, {}).get("losses_cf", 0.0), 2)),
         ("Total gains £", round(t.gains, 2) if t else 0), ("Total losses £", round(t.losses, 2) if t else 0),
         ("Total net gain/loss £", round(t.net, 2) if t else 0),
         ("Losses brought forward £", round(lc.get("losses_bf", 0), 2)),
@@ -412,6 +514,9 @@ def workbook(rep: TaxReport, year: str) -> bytes:
         cm = rep.commissions
         (cm[cm["tax_year"] == year].drop(columns=["tax_year"]) if not cm.empty else pd.DataFrame()).to_excel(
             xw, sheet_name="Commissions", index=False)
+        co = rep.company
+        (co[co["tax_year"] == year].drop(columns=["tax_year"]) if not co.empty else pd.DataFrame()).to_excel(
+            xw, sheet_name="Sales to your company", index=False)
         inc.to_excel(xw, sheet_name="Income", index=False)
         (inc.groupby("kind", as_index=False)["gbp"].sum() if not inc.empty else pd.DataFrame()).to_excel(
             xw, sheet_name="Income summary", index=False)
@@ -516,6 +621,11 @@ BUCKETS = [
     ("Capital gains", "Options – gains"),
     ("Capital gains", "Options – losses"),
     ("Capital gains", "Commissions (from Payments)"),
+    ("Capital gains", "Sales to your company – gains"),
+    ("Capital gains", "Sales to your company – losses"),
+    ("Capital gains", "Sales to your company – earlier losses used"),
+    ("Capital gains", "Sales to your company – net gain counted"),
+    ("Capital gains", "Sales to your company – losses carried forward"),
     ("Capital gains", "Net gain / loss for the year"),
     ("Capital gains", "Losses brought forward"),
     ("Capital gains", "Losses used"),
@@ -531,6 +641,10 @@ def year_buckets(rep: TaxReport, year: str) -> Dict[str, float]:
     o = rep.option_years.get(year, {})
     t = rep.totals.get(year)
     lc = rep.losses.get(year, {})
+    cy = rep.company_years.get(year, {})
+    if not cy and rep.company_years:                      # carried-forward company losses show in later years too
+        earlier = [y_ for y_ in sorted(rep.company_years) if y_ < year]
+        cy = {"losses_cf": rep.company_years[earlier[-1]]["losses_cf"]} if earlier else {}
     return {
         "Dividends (gross)": float(k.get("Dividends", 0.0)),
         "Foreign tax withheld": float(k.get("Foreign tax withheld", 0.0)),
@@ -541,6 +655,11 @@ def year_buckets(rep: TaxReport, year: str) -> Dict[str, float]:
         "Options – gains": o.get("gains", 0.0),
         "Options – losses": o.get("losses", 0.0),
         "Commissions (from Payments)": rep.commission_years.get(year, 0.0),
+        "Sales to your company – gains": cy.get("gains", 0.0),
+        "Sales to your company – losses": cy.get("losses", 0.0),
+        "Sales to your company – earlier losses used": cy.get("used", 0.0),
+        "Sales to your company – net gain counted": cy.get("counted", 0.0),
+        "Sales to your company – losses carried forward": cy.get("losses_cf", 0.0),
         "Net gain / loss for the year": t.net if t else 0.0,
         "Losses brought forward": lc.get("losses_bf", 0.0),
         "Losses used": lc.get("used", 0.0),
@@ -550,7 +669,7 @@ def year_buckets(rep: TaxReport, year: str) -> Dict[str, float]:
 
 
 def tax_years(rep: TaxReport) -> List[str]:
-    return sorted(set(rep.years) | set(rep.option_years) | set(rep.commission_years)
+    return sorted(set(rep.years) | set(rep.option_years) | set(rep.commission_years) | set(rep.company_years)
                   | set(rep.income["tax_year"].dropna()))
 
 

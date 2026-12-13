@@ -227,7 +227,7 @@ def test_workbook_has_all_sheets():
     import io, openpyxl
     wb = openpyxl.load_workbook(io.BytesIO(workbook(_rep(), "2024/25")))
     assert wb.sheetnames == ["All years", "Summary", "Disposals", "Proceeds", "Cost matching", "S104 pools", "Options (closed)",
-                             "Option cash flows", "Commissions", "Income", "Income summary"]
+                             "Option cash flows", "Commissions", "Sales to your company", "Income", "Income summary"]
     assert wb["Disposals"].max_row == 2 and wb["Cost matching"].max_row == 3
 
 

@@ -245,6 +245,19 @@ tx_labels = Table(
     Column("updated_at", DateTime(timezone=True), default=_now, onupdate=_now),
 )
 
+company_sales = Table(
+    "company_sales", metadata,                          # personal assets sold to a company you control
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("sold_on", Date, nullable=False),
+    Column("asset", String(255), nullable=False),
+    Column("instrument_key", String(80)),               # a security in your statements: its later sales are the company's
+    Column("company", String(100), nullable=False),
+    Column("proceeds_gbp", Float, nullable=False),
+    Column("cost_gbp", Float),                          # blank for a statement security: cost comes from its purchases / lots
+    Column("acquired_on", Date),
+    Column("notes", Text),
+)
+
 ALL_TABLES = [t.name for t in metadata.sorted_tables]
 
 
