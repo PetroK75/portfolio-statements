@@ -85,8 +85,19 @@ ccys |= set(ovr["currency"].dropna()) if not ovr.empty and "currency" in ovr els
 ccys |= {("GBP" if c == "GBp" else c) for c in qccy.values() if c}
 # history back to the oldest statement date (value-only holdings are repriced from it), at least ~3 months
 oldest = pd.to_datetime(pos["as_of"]).min() if not pos.empty else pd.Timestamp.today()
-start = min(oldest - pd.Timedelta(days=7), pd.Timestamp.today() - pd.Timedelta(days=95))
-closes = prices.closes(mapped + prices.needed_fx(ccys, rep), start.strftime("%Y-%m-%d"))
+# …and at least back to a year ago, for the year-to-date and last-12-months returns
+from core.period_return import period_starts  # noqa: E402
+_starts = period_starts(dt.date.today())
+_tx_all = db.all_transactions(eng)
+_since = pd.Timestamp(min(_starts.values()))
+_tx_win = _tx_all[pd.to_datetime(_tx_all["trade_date"]) > _since] if not _tx_all.empty else _tx_all
+# holdings sold in the period need their prices too
+_sold = tuple(sorted({t for k in (set(_tx_win["instrument_key"].dropna()) if not _tx_win.empty else set()) - held
+                      if (t := tick_of.get(k)) and t != automap.NO_PRICE and not prices.is_option_symbol(t)
+                      and not automap.option_parts(k)} - set(mapped)))
+ccys |= set(_tx_win["currency"].dropna()) if not _tx_win.empty else set()
+start = min(oldest - pd.Timedelta(days=7), _since - pd.Timedelta(days=10))
+closes = prices.closes(mapped + _sold + prices.needed_fx(ccys, rep), start.strftime("%Y-%m-%d"))
 
 vp = value_positions(pos, tmap, ovr, rep, closes, qccy, option_marks=marks)
 vp_all = vp                                   # before the entity filter: IRR follows shares across all accounts
@@ -357,6 +368,84 @@ with mv_tab:
         if not SHOW:
             st.caption("Amounts are hidden — press **Show amounts** at the top to see them.")
 
+# ---------- year to date and last 12 months (see core/period_return.py for the method) ----------
+def _period_returns() -> dict:
+    from core.period_return import liquid_return, with_illiquid
+    from core.portfolio import fx_on as _fx_on
+    if df.empty:
+        return {}
+    div = {k: float(d or 1.0) for k, d in zip(tmap.get("instrument_key", []), tmap.get("price_divisor", []))}
+
+    def price_series(k):
+        t = tick_of.get(k)
+        if not t or t == automap.NO_PRICE or t not in closes.columns or not closes[t].notna().any():
+            return None, None
+        qc, d = qccy.get(t), div.get(k, 1.0)
+        if not qc and t.endswith(".L"):
+            qc = "GBp"
+        if qc == "GBp":
+            qc, d = "GBP", 100.0
+        return closes[t] / d, (qc.upper() if qc else None)
+
+    fx = lambda c, d: _fx_on(c, rep, closes, pd.Timestamp(d))  # noqa: E731
+    as_of = (pos.assign(a=pos["account_name"].fillna(pos["account_ref"]).astype(str))
+             .groupby("a")["as_of"].max().map(lambda x: pd.Timestamp(x).date()).to_dict()) if not pos.empty else {}
+    first = (_tx_all.assign(a=_tx_all["account_name"].astype(str)).groupby("a")["trade_date"].min()
+             .map(lambda x: pd.Timestamp(x).date()).to_dict()) if not _tx_all.empty else {}
+    accts = set(df["account"].astype(str))
+    hist = {a: first.get(a, as_of.get(a)) for a in accts}
+    out = {}
+    for name, start_d in _starts.items():
+        liq_r = liquid_return(df, _tx_all, start_d, dt.date.today(), price_series, fx, as_of=as_of, history_from=hist)
+        out[name] = (liq_r, with_illiquid(liq_r, il_all, fx))
+    return out
+
+
+try:
+    period = _period_returns()
+except Exception as e:                       # a return figure must never stop the page
+    period = {}
+    print(f"period returns failed: {e!r}")
+
+
+def period_metrics(cols, which: int, prefix: str = ""):
+    """which: 0 liquid, 1 net worth."""
+    for col, (name, label) in zip(cols, [("ytd", "Year to date"), ("ltm", "Last 12 months")]):
+        r = period.get(name, (None, None))[which]
+        if r is None:
+            col.metric(prefix + label, "—")
+            continue
+        col.metric(prefix + label, money(r.gain), pct(r.pct) if r.pct is not None else None,
+                   help=f"Gain since {r.start:%d %b %Y} in {base}, net of money put in or taken out, and the return "
+                        "on what was invested (Modified Dietz). Holdings at the start are rebuilt from today's and "
+                        "the trades since; cash counts at today's balance"
+                        + ("; illiquid holdings at their current valuation (only currency moves count)"
+                           if which else "") + ".")
+
+
+def period_note():
+    notes = []
+    r = period.get("ltm", (None, None))[0]
+    if r is None:
+        return
+    if r.short_history:
+        notes.append(f"{len(r.short_history)} account(s) have statements starting after "
+                     f"{r.start:%d %b %Y}, so their holdings count as held throughout")
+    if r.no_history:
+        notes.append(f"{len(r.no_history)} holding(s) have no price history and count at today's price")
+    if notes:
+        names = {}
+        if not _tx_win.empty:                 # holdings sold in the period: the name on the statement
+            t = _tx_win.dropna(subset=["instrument_key"])
+            names = dict(zip(t["instrument_key"], t["description"].fillna(t["symbol"]).fillna(t["instrument_key"])))
+        names.update(df.dropna(subset=["instrument_key"]).drop_duplicates("instrument_key")
+                     .set_index("instrument_key")["name"].astype(str).to_dict())
+        detail = (("No price history: " + ", ".join(sorted(names.get(k, str(k)) for k in r.no_history)) + ". ")
+                  if r.no_history else "") + (("Short history: " + ", ".join(sorted(r.short_history)) + ".")
+                                              if r.short_history else "")
+        st.caption("Returns: " + "; ".join(notes) + ".", help=detail)
+
+
 # ======================= LIQUID HOLDINGS =======================
 with tabs[0]:
     if df.empty:
@@ -409,6 +498,11 @@ with tabs[0]:
                     pct(market.weighted(df.assign(div_yield=df["div_yield"].fillna(0)), "div_yield"), 2).lstrip("+"))
         c[3].metric("Beta (stocks)", num(market.weighted(sec[sec["asset_class"] == "Stock"], "beta"), 2))
         c[4].metric("Analyst upside (wtd)", pct(market.weighted(sec, "upside")))
+        if period:
+            c = st.columns(6)
+            period_metrics(c[:2], 0)
+            with c[2]:
+                period_note()
 
         liquid_day_pct = day / day_base if day_base else None
         liquid_mtd_pct = mtd / mtd_base if mtd_base else None
@@ -885,6 +979,12 @@ with nw_tab:
         c[4].metric("Liquid: today / MTD", pct(liquid_day_pct), f"{pct(liquid_mtd_pct)} month to date",
                     help="Performance of the liquid holdings. Illiquid holdings move only when you update a valuation.")
         c[4].caption(f"of which FX: {pct(liquid_day_fx_pct)} today, {pct(liquid_mtd_fx_pct)} MTD")
+    if period:
+        c = st.columns(5)
+        period_metrics(c[:2], 1, "Net worth: ")
+        period_metrics(c[2:4], 0, "Liquid: ")
+        with c[4]:
+            period_note()
 
     if not df.empty:
         with st.container(border=True):
