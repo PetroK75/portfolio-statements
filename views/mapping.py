@@ -135,3 +135,92 @@ if st.button("Save notes"):
         if note or tags or r.instrument_key in set(nts.get("instrument_key", [])):
             db.upsert_note(eng, r.instrument_key, note, tags)
     st.success("Notes saved.")
+
+# ---------------------------------------------------------------- our own marks
+st.markdown("#### Own marks (holdings without market history)")
+st.caption("Options and UK gilts have no daily prices to look back on, so the Dashboard saves its own mark "
+           "for them every day it runs; the history uses the last mark on or before each date. Prices are per "
+           "unit in the holding's currency: an option's price per share, a gilt's price per £1 nominal "
+           "(e.g. 0.2258 for 22.58). Earlier ones can be pasted below, or worked out for options with the "
+           "option model.")
+from core import own_marks  # noqa: E402
+from core.period_return import month_ends  # noqa: E402
+import datetime as _dt  # noqa: E402
+
+_om = own_marks.table(eng)
+_names = ({r.instrument_key: (r.description or r.symbol or r.instrument_key) for r in pos.itertuples()}
+          if not pos.empty else {})
+if not _om.empty:
+    _om["day"] = pd.to_datetime(_om["day"]).dt.date
+    summ = (_om.sort_values("day").groupby("instrument_key")
+            .agg(marks=("day", "size"), first=("day", "min"), last=("day", "max"), latest=("price", "last"),
+                 sources=("source", lambda s: ", ".join(sorted(set(map(str, s))))))
+            .reset_index())
+    summ.insert(1, "holding", summ["instrument_key"].map(lambda k: _names.get(k, k)))
+    st.dataframe(summ.drop(columns=["instrument_key"]), hide_index=True, width="stretch")
+else:
+    st.caption("No marks saved yet: they start with the next Dashboard visit.")
+
+_unpriced = sorted(k for k in (set(pos["instrument_key"]) if not pos.empty else set())
+                   if automap.option_parts(k) or "GILT" in str(k).upper()
+                   or not ({t for kk, t in zip(tmap.get("instrument_key", []), tmap.get("yahoo_ticker", []))
+                            if kk == k and isinstance(t, str) and t} - {automap.NO_PRICE}))
+with st.expander("Add past marks"):
+    st.caption("One line each: date, holding, price per unit — e.g. `31/12/2025, TREASURY 0.5% 22/10/2061, "
+               "0.2470`. The holding can be part of its name as long as it matches one holding only. "
+               "A mark you add replaces the saved one for that day.")
+    txt = st.text_area("Marks", key="own_marks_text", height=160, label_visibility="collapsed")
+    if st.button("Add marks", disabled=not txt.strip()):
+        rows, bad = own_marks.parse(txt, list(pos["instrument_key"].unique()) if not pos.empty else [])
+        n = own_marks.save(eng, ((k, d, p, own_marks.MANUAL) for k, d, p in rows))
+        st.success(f"Added {n} mark(s).")
+        if bad:
+            st.warning("Couldn't read: " + " · ".join(bad[:10]) + (" …" if len(bad) > 10 else ""))
+
+    _txo = db.all_transactions(eng)
+    _txo = _txo[_txo["instrument_key"].map(lambda k: isinstance(k, str) and automap.option_parts(k) is not None)] \
+        if not _txo.empty else _txo
+    opts = sorted({k for k in _unpriced if automap.option_parts(k)} | set(_txo["instrument_key"]))
+    if opts:
+        st.markdown("**Options: fill past month-ends with the option model**")
+        st.caption("For each option held at some point (from the statements' trades), its price at the month-ends "
+                   "it was held: the underlying's close that day and the time left to expiry, with the volatility "
+                   "implied by the latest statement price (or, for a closed one, by the price it was traded at). "
+                   "Month-ends that already have a mark are left alone.")
+        if st.button("Fill option month-ends"):
+            today = _dt.date.today()
+            ends = [d for d in month_ends(today, 36) if d < today]
+            have = set(zip(_om["instrument_key"], _om["day"])) if not _om.empty else set()
+            held_now = pos.set_index("instrument_key") if not pos.empty else pd.DataFrame()
+            n, spots = 0, {}
+            with st.spinner("Fetching the underlyings' closes…"):
+                for k in opts:
+                    und, exp, strike, pc = automap.option_parts(k)
+                    ysym = prices.OPTION_UNDERLYING.get(und, "^" + und if und in ("SPX", "NDX", "RUT") else und)
+                    if ysym not in spots:
+                        c = prices.closes((ysym,), (ends[0] - _dt.timedelta(days=10)).isoformat())
+                        spots[ysym] = c[ysym] if not c.empty and ysym in c.columns else None
+                    if spots[ysym] is None:
+                        continue
+                    tr = _txo[_txo["instrument_key"] == k].sort_values("trade_date")
+                    opened = pd.Timestamp(tr["trade_date"].iloc[0]).date() if len(tr) else None
+                    if k in held_now.index:
+                        p = held_now.loc[[k]].iloc[0]
+                        units = (p["quantity"] or 0) * (p["multiplier"] if pd.notna(p["multiplier"]) and p["multiplier"] else 1.0)
+                        if not units or pd.isna(p["market_value"]):
+                            continue
+                        anchor = (abs(float(p["market_value"]) / units), pd.Timestamp(p["as_of"]).date())
+                        until = anchor[1]
+                    else:
+                        paid = tr[tr["amount"].abs() > 0]
+                        if paid.empty:
+                            continue
+                        f = paid.iloc[0]
+                        anchor = (abs(float(f["amount"])) / (abs(float(f["quantity"] or 1)) * 100.0),
+                                  pd.Timestamp(f["trade_date"]).date())
+                        until = pd.Timestamp(tr["trade_date"].iloc[-1]).date()
+                    days = [d for d in ends if d < until and (opened is None or d >= opened) and (k, d) not in have]
+                    rows = own_marks.model_marks(k, exp, float(strike), pc, days, spots[ysym], anchor)
+                    n += own_marks.save(eng, ((k, d, px, own_marks.MODEL) for d, px in rows),
+                                        keep_sources=(own_marks.MANUAL, own_marks.APP))
+            st.success(f"Saved {n} model mark(s).")

@@ -41,6 +41,27 @@ def default_lookups() -> Lookups:
                    search_isin=prices.search_isin, resolve_option=prices.resolve_option)
 
 
+SAXO_TX_OPT = re.compile(r"\bOption\s+(?P<mon>[A-Z][a-z]{2})(?P<yr>\d{4})(?P<strike>\d+(?:\.\d+)?)(?P<pc>[PC])\b"
+                         r"[^—]*—\s*(?P<und>\S+)")
+SAXO_UNDERLYING = {"S&P500INDEX": "SPX", "S&P500": "SPX", "NASDAQ100INDEX": "NDX", "NASDAQ100": "NDX",
+                   "RUSSELL2000INDEX": "RUT", "RUSSELL2000": "RUT"}
+
+
+def saxo_option_key(description: str) -> Optional[str]:
+    """The contract key ('Saxo:OPT:SPX:2026-09-18:6850:P') for a Saxo option trade described like
+    'Option Sep20266850P — S&P500Index Buy1@300.30'. Index options expire on the month's third Friday.
+    None when the text isn't an option Saxo names this way."""
+    m = SAXO_TX_OPT.search(description or "")
+    if not m:
+        return None
+    und = SAXO_UNDERLYING.get(m["und"].upper())
+    if not und:
+        return None
+    first = datetime.strptime(m["mon"] + m["yr"], "%b%Y").date()
+    third_friday = first.replace(day=1 + (4 - first.weekday()) % 7 + 14)
+    return f"Saxo:OPT:{und}:{third_friday.isoformat()}:{float(m['strike']):g}:{m['pc']}"
+
+
 def option_parts(instrument_key: str):
     m = SAXO_OPT.match(instrument_key)
     if m:

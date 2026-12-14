@@ -1,0 +1,137 @@
+"""Our own marks: a price per unit, per day, for holdings the market data has no history for
+(options, UK gilts). Each time the Dashboard runs it saves that day's mark, so every month-end
+gets one; past ones can be pasted in (e.g. from your own records) or, for options, worked out
+with the option model at past closes of the underlying.
+
+The history (month-end values, period returns) uses these marks for such holdings: the value on a
+date is the last mark on or before it. Prices are per unit in the holding's quote currency — the
+same as the Dashboard's marks (an option's price per share, a gilt's price per £1 nominal)."""
+from __future__ import annotations
+
+import datetime as dt
+import re
+from typing import Dict, Iterable, List, Optional, Tuple
+
+import pandas as pd
+from sqlalchemy import and_, delete, insert, select
+from sqlalchemy.engine import Engine
+
+from core import db
+
+APP, MODEL, MANUAL = "app mark", "model", "manual"
+
+
+def series(engine: Engine) -> Dict[str, pd.Series]:
+    """{instrument_key: prices indexed by day, oldest first}."""
+    with engine.connect() as conn:
+        rows = conn.execute(select(db.own_marks.c.instrument_key, db.own_marks.c.day, db.own_marks.c.price)
+                            .order_by(db.own_marks.c.day)).all()
+    out: Dict[str, list] = {}
+    for k, d, p in rows:
+        out.setdefault(k, []).append((pd.Timestamp(d), float(p)))
+    return {k: pd.Series([p for _, p in v], index=pd.DatetimeIndex([d for d, _ in v])) for k, v in out.items()}
+
+
+def table(engine: Engine) -> pd.DataFrame:
+    with engine.connect() as conn:
+        return pd.read_sql(select(db.own_marks), conn)
+
+
+def save(engine: Engine, rows: Iterable[Tuple[str, dt.date, float, str]], keep_sources: tuple = ()) -> int:
+    """Write (instrument_key, day, price, source) rows, replacing any mark on the same day — except
+    one whose source is in keep_sources. Returns the number written."""
+    n = 0
+    with engine.begin() as conn:
+        have = {(k, pd.Timestamp(d).date()): (float(p), s) for k, d, p, s in conn.execute(
+            select(db.own_marks.c.instrument_key, db.own_marks.c.day, db.own_marks.c.price,
+                   db.own_marks.c.source)).all()}
+        for k, d, p, src in rows:
+            if p is None or p != p:
+                continue
+            d = pd.Timestamp(d).date()
+            old = have.get((k, d))
+            if old is not None:
+                if old[1] in keep_sources or (abs(old[0] - float(p)) < 1e-9 and old[1] == src):
+                    continue
+                conn.execute(delete(db.own_marks).where(and_(db.own_marks.c.instrument_key == k,
+                                                             db.own_marks.c.day == d)))
+            conn.execute(insert(db.own_marks).values(instrument_key=k, day=d, price=float(p), source=src))
+            have[(k, d)] = (float(p), src)
+            n += 1
+    return n
+
+
+def record(engine: Engine, prices: Dict[str, float], day: dt.date) -> int:
+    """Today's marks (per unit) for the holdings in `prices`. A mark you entered by hand for the same
+    day is kept."""
+    return save(engine, ((k, day, p, APP) for k, p in prices.items()), keep_sources=(MANUAL,))
+
+
+def delete_marks(engine: Engine, instrument_key: str, source: Optional[str] = None) -> None:
+    with engine.begin() as conn:
+        w = db.own_marks.c.instrument_key == instrument_key
+        if source:
+            w = and_(w, db.own_marks.c.source == source)
+        conn.execute(delete(db.own_marks).where(w))
+
+
+def _day(s: str) -> Optional[dt.date]:
+    s = s.strip()
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d.%m.%Y", "%d-%m-%Y", "%d/%m/%y"):
+        try:
+            return dt.datetime.strptime(s, fmt).date()
+        except ValueError:
+            pass
+    return None
+
+
+def parse(text: str, known: Iterable[str]) -> Tuple[List[Tuple[str, dt.date, float]], List[str]]:
+    """Lines of 'date, holding, price' (comma, semicolon or tab). The holding is its instrument key or
+    an unambiguous part of it. Returns the rows and the lines that couldn't be read."""
+    known = list(known)
+    rows, bad = [], []
+    for line in (text or "").splitlines():
+        if not line.strip():
+            continue
+        parts = [p.strip() for p in re.split(r"[;\t]" if re.search(r"[;\t]", line) else ",", line)]
+        parts = [p for p in parts if p]
+        if len(parts) != 3:
+            bad.append(line)
+            continue
+        d, name, px = _day(parts[0]), parts[1], parts[-1]
+        try:
+            price = float(px.replace("'", "").replace(" ", ""))
+        except ValueError:
+            price = None
+        hits = [k for k in known if k == name] or [k for k in known if name.upper() in k.upper()]
+        if d is None or price is None or len(hits) != 1:
+            bad.append(line)
+            continue
+        rows.append((hits[0], d, price))
+    return rows, bad
+
+
+def model_marks(key: str, expiry: dt.date, strike: float, pc: str, days: Iterable[dt.date],
+                spot: pd.Series, anchor: Tuple[float, dt.date], rate: float = 0.04,
+                div_yield: float = 0.015) -> List[Tuple[dt.date, float]]:
+    """An option's price at past days with the option model: the underlying's close that day, the
+    time left to expiry, and the vol implied by the statement price on the statement date (anchor)."""
+    from core.options import bs_price, implied_vol, years_to_expiry
+
+    def close(d):
+        s = spot[spot.index <= pd.Timestamp(d)].dropna()
+        return float(s.iloc[-1]) if len(s) else None
+
+    px0, d0 = anchor
+    s0 = close(d0)
+    t0 = years_to_expiry(expiry, dt.datetime.combine(d0, dt.time(21, 0), tzinfo=dt.timezone.utc))
+    vol = implied_vol(px0, s0, strike, t0, rate, div_yield, pc) if s0 and t0 > 0 else None
+    if not vol:
+        return []
+    out = []
+    for d in days:
+        s = close(d)
+        t = years_to_expiry(expiry, dt.datetime.combine(d, dt.time(21, 0), tzinfo=dt.timezone.utc))
+        if s and t > 0:
+            out.append((d, bs_price(s, strike, t, rate, div_yield, vol, pc)))
+    return out

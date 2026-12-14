@@ -80,6 +80,19 @@ if gilt_held:
             marks[k] = {"price": g["price"] / 100.0, "prev": None, "basis": "HL gilt price (clean, 15-min delayed)",
                         "as_of": pd.Timestamp.today().date(), "source": "HL gilt price", "inputs": {}}
 qccy = _qccy.result() if _qccy else {}
+# our own marks: options and gilts have no market history, so each day's mark is kept (one per day)
+# and the history uses them (core/own_marks.py)
+from core import own_marks  # noqa: E402
+_today_marks = {k: float(m["price"]) for k, m in marks.items()
+                if m and m.get("price") is not None and pd.notna(m["price"])}
+try:
+    own_marks.record(eng, _today_marks, dt.date.today())
+except Exception as e:  # noqa: BLE001 - saving a mark must never stop the page
+    print(f"own marks not saved: {e!r}")
+try:
+    _own_marks = own_marks.series(eng)
+except Exception:  # noqa: BLE001
+    _own_marks = {}
 ccys = set(pos.get("currency", [])) | set(cash.get("currency", [])) | set(manual.get("currency", []))
 ccys |= set(ovr["currency"].dropna()) if not ovr.empty and "currency" in ovr else set()
 ccys |= {("GBP" if c == "GBp" else c) for c in qccy.values() if c}
@@ -398,13 +411,29 @@ def _price_series(k):
     """Daily closes of a holding in its quote currency (pence quotes in pounds), or (None, None)."""
     t = tick_of.get(k)
     if not t or t == automap.NO_PRICE or t not in closes.columns or not closes[t].notna().any():
-        return None, None
+        return _own_series(k)
     qc, d = qccy.get(t), _div.get(k, 1.0)
     if not qc and t.endswith(".L"):
         qc = "GBp"
     if qc == "GBp":
         qc, d = "GBP", 100.0
     return closes[t] / d, (qc.upper() if qc else None)
+
+
+_quote_of = ({r.instrument_key: r.quote_ccy for r in df_all.itertuples() if isinstance(r.instrument_key, str)}
+             if not df_all.empty else {})
+
+
+def _own_series(k):
+    """Our own stored marks for a holding without market history, plus today's, or (None, None)."""
+    s = _own_marks.get(k)
+    if s is None or s.empty:
+        return None, None
+    if k in _today_marks:
+        s = s[s.index < pd.Timestamp(dt.date.today())]
+        s = pd.concat([s, pd.Series([_today_marks[k]], index=[pd.Timestamp(dt.date.today())])])
+    ccy = _quote_of.get(k)
+    return s, (str(ccy).upper() if ccy else None)
 
 
 def _fx(c, d):

@@ -25,6 +25,7 @@ from datetime import date, datetime
 from typing import Dict, List, Optional, Tuple
 
 from core.models import CashBalance, Check, ParsedStatement, Position, Transaction, instrument_key
+from core.automap import option_parts, saxo_option_key
 
 BANK = "Saxo"
 NAME = "saxo_transaction_balance_pdf"
@@ -367,7 +368,8 @@ def parse_pages(pages: List[List[Word]], file_name: str = "") -> ParsedStatement
     # reconciliation: per security, purchases + transfers in - sales = held now (0 if sold out)
     net = defaultdict(float)
     for sub, t, tid in txs:
-        if t.instrument_key and t.instrument_key != "Saxo:OPTION" and t.tx_type in ("buy", "sell", "transfer_in"):
+        if (t.instrument_key and t.instrument_key != "Saxo:OPTION" and not option_parts(t.instrument_key)
+                and t.tx_type in ("buy", "sell", "transfer_in")):
             net[t.instrument_key] += t.quantity or 0.0
     for x in link["transfers"]:
         net[x.instrument_key] += x.quantity or 0.0
@@ -608,7 +610,8 @@ def _link_trades(lots: List[dict], closed: List[dict], trade_meta: List[dict], t
     for tm in trade_meta:
         if tm["is_option"]:
             t_opt = txs[tm["i"]][1]
-            t_opt.instrument_key = "Saxo:OPTION"     # options: reported separately (cash flows = gains/losses)
+            # options: their own contract key when the text names one (else reported together)
+            t_opt.instrument_key = saxo_option_key(t_opt.description or "") or "Saxo:OPTION"
             t_opt.symbol = t_opt.symbol or "Option"
             if t_opt.tx_type == "transfer_in":       # zero-amount option bookings (e.g. expiry) aren't transfers
                 t_opt.tx_type = "buy"

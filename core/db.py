@@ -260,6 +260,14 @@ price_splits = Table(
     Column("ratio", Float, nullable=False),             # new shares per old share (2 = two-for-one)
 )
 
+own_marks = Table(
+    "own_marks", metadata,                              # our own price per unit for holdings with no market history
+    Column("instrument_key", String(80), primary_key=True),
+    Column("day", Date, primary_key=True),
+    Column("price", Float, nullable=False),             # per unit, in the holding's quote currency
+    Column("source", String(40)),                       # app mark | model | funds master | manual
+)
+
 price_history_from = Table(
     "price_history_from", metadata,                     # how far back each symbol's history has been fetched
     Column("symbol", String(40), primary_key=True),
@@ -361,6 +369,22 @@ def _pg_schema_current(engine: Engine) -> bool:
     return True
 
 
+def fix_saxo_option_keys(engine: Engine) -> int:
+    """Saxo option trades stored under the shared key 'Saxo:OPTION' get their own contract key (read
+    from the description), so the history knows which contracts were held when. Idempotent."""
+    from core.automap import saxo_option_key
+    n = 0
+    with engine.begin() as conn:
+        rows = conn.execute(select(transactions.c.id, transactions.c.description)
+                            .where(transactions.c.instrument_key == "Saxo:OPTION")).all()
+        for i, d in rows:
+            k = saxo_option_key(d or "")
+            if k:
+                conn.execute(update(transactions).where(transactions.c.id == i).values(instrument_key=k))
+                n += 1
+    return n
+
+
 def init_schema(engine: Engine) -> None:
     if engine.dialect.name == "postgresql":
         try:
@@ -370,6 +394,10 @@ def init_schema(engine: Engine) -> None:
             print(f"[db] quick schema check failed ({type(e).__name__}), running the full check")
     metadata.create_all(engine)
     _add_missing_columns(engine)
+    try:
+        fix_saxo_option_keys(engine)
+    except Exception as e:  # noqa: BLE001 - never stops the app
+        print(f"[db] option keys not updated: {e!r}")
     if engine.dialect.name == "postgresql":
         with engine.begin() as conn:
             for name in ALL_TABLES:
@@ -1069,7 +1097,7 @@ def clear_read_cache() -> None:
 
 
 # writes to these tables don't change anything the read cache holds (company data is read separately)
-_NO_CLEAR = _re.compile(r'^\s*(insert\s+into|update|delete\s+from)\s+"?(public"?\.)?"?(market_cache|price_history|price_history_from|price_splits)\b', _re.I)
+_NO_CLEAR = _re.compile(r'^\s*(insert\s+into|update|delete\s+from)\s+"?(public"?\.)?"?(market_cache|price_history|price_history_from|price_splits|own_marks)\b', _re.I)
 
 
 @_event.listens_for(Engine, "before_cursor_execute")

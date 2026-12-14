@@ -74,7 +74,7 @@ def history(engine, key: str) -> None:
     """Pick an illiquid holding to see and edit its past values (used for the monthly history)."""
     from core import db
     from core.ui import mask_frame, shown
-    mk = marks.table(engine)
+    mk = marks.table(engine, with_funds=True)      # commitment funds too: their value on past dates
     if mk.empty:
         return
     st.markdown("#### Valuation history")

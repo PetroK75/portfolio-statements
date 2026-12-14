@@ -12,13 +12,14 @@ from core import db
 from core.funds import FUND_WORDS
 
 
-def table(engine) -> pd.DataFrame:
-    """Active illiquid holdings that can take a mark here (not commitment funds)."""
+def table(engine, with_funds: bool = False) -> pd.DataFrame:
+    """Active illiquid holdings that can take a mark here (not commitment funds, unless with_funds:
+    those are marked on the Private funds page, but can still take past values)."""
     m = db.read_table(engine, db.manual_items)
     if m.empty:
         return m
     m = m[(m["kind"] == "illiquid") & m["active"].astype(bool)]
-    return m[~m["label"].astype(str).str.contains(FUND_WORDS)].copy()
+    return m.copy() if with_funds else m[~m["label"].astype(str).str.contains(FUND_WORDS)].copy()
 
 
 def value(cost: Optional[float], mark: Optional[float], current: float) -> float:

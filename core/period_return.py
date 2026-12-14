@@ -22,6 +22,8 @@ from typing import Callable, Dict, Optional
 import numpy as np
 import pandas as pd
 
+from core.automap import option_parts
+
 MOVES = {"buy", "sell", "transfer_in", "transfer_out", "corporate_action"}
 INCOME = {"dividend", "withholding_tax", "withholding", "tax", "interest", "coupon", "fee"}
 
@@ -128,6 +130,11 @@ def _holding_now(rows: list):
     return units, value, ccy, (units / qsum if qsum else 1.0), {r["asset_class"] for r in rows}
 
 
+def _mult(now: list, mult: float, key) -> float:
+    """Units per quantity: today's, or for an option no longer held, a contract of 100."""
+    return 100.0 if not now and isinstance(key, str) and option_parts(key) else mult
+
+
 def _in_todays_terms(moved: list, units_now: float, mult: float) -> list:
     """Each share movement with its quantity in today's units, newest first, and whether it was a split.
     A corporate action with no money on the same holding that leaves shares both before and after it is a
@@ -220,6 +227,7 @@ def liquid_return(lines: pd.DataFrame, tx: pd.DataFrame, start: dt.date, today: 
     for acct, k in sorted(set(now_g) | set(w_g), key=lambda x: (x[0], str(x[1]))):
         now, mine = now_g.get((acct, k), []), w_g.get((acct, k), [])
         units_now, v1, ccy, mult, classes = _holding_now(now)
+        mult = _mult(now, mult, k)
         moved = [r for r in mine if r["tx_type"] in MOVES]
         terms = _in_todays_terms(moved, units_now, mult)
         units0 = units_now - sum(q for _, q, _ in terms)
@@ -354,6 +362,7 @@ def lines_at(lines: pd.DataFrame, tx: pd.DataFrame, when: dt.date, today: dt.dat
     for acct, k in sorted(set(now_g) | set(ws_g), key=lambda x: (x[0], str(x[1]))):
         now, moved = now_g.get((acct, k), []), ws_g.get((acct, k), [])
         units_now, v_now, ccy, mult, classes = _holding_now(now)
+        mult = _mult(now, mult, k)
         units = units_now - sum(q for _, q, _ in _in_todays_terms(moved, units_now, mult))
         if abs(units) <= 1e-9 * max(1.0, abs(units_now)):
             continue
