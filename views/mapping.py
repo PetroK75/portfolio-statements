@@ -167,11 +167,15 @@ _unpriced = sorted(k for k in (set(pos["instrument_key"]) if not pos.empty else 
                             if kk == k and isinstance(t, str) and t} - {automap.NO_PRICE}))
 with st.expander("Add past marks"):
     st.caption("One line each: date, holding, price per unit — e.g. `31/12/2025, TREASURY 0.5% 22/10/2061, "
-               "0.2470`. The holding can be part of its name as long as it matches one holding only. "
-               "A mark you add replaces the saved one for that day.")
+               "0.2470`. The holding can be part of its name as long as it matches one holding only (holdings "
+               "sold since count too, e.g. one taken over for cash). A mark you add replaces the saved one for "
+               "that day.")
     txt = st.text_area("Marks", key="own_marks_text", height=160, label_visibility="collapsed")
     if st.button("Add marks", disabled=not txt.strip()):
-        rows, bad = own_marks.parse(txt, list(pos["instrument_key"].unique()) if not pos.empty else [])
+        _tk = db.all_transactions(eng)          # holdings sold since (e.g. taken over) can take marks too
+        _known = (set(pos["instrument_key"].dropna()) if not pos.empty else set()) | \
+            (set(_tk["instrument_key"].dropna()) if not _tk.empty else set())
+        rows, bad = own_marks.parse(txt, sorted(_known))
         n = own_marks.save(eng, ((k, d, p, own_marks.MANUAL) for k, d, p in rows))
         st.success(f"Added {n} mark(s).")
         if bad:

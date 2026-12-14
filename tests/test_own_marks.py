@@ -83,3 +83,16 @@ def test_a_closed_option_counts_100_per_contract():
     opt = at[at["instrument_key"] == k].iloc[0]
     assert opt["units"] == pytest.approx(100)
     assert opt["market_value"] == pytest.approx(35000)
+
+
+def test_takeover_without_share_count_gets_it_from_the_own_mark():
+    from core.own_marks import fill_takeover_units
+    tx = pd.DataFrame([
+        {"trade_date": "2025-10-16", "tx_type": "sell", "instrument_key": "HL:ACME PLC", "quantity": None,
+         "price": None, "amount": 1800.0, "description": "Takeover (whole holding): Acme plc"},
+        {"trade_date": "2025-10-16", "tx_type": "sell", "instrument_key": "HL:OTHER PLC", "quantity": None,
+         "price": None, "amount": 500.0, "description": "Takeover (whole holding): Other plc"}])
+    marks = {"HL:ACME PLC": pd.Series([1.5, 1.8], index=pd.to_datetime(["2025-09-30", "2025-10-16"]))}
+    out = fill_takeover_units(tx, marks)
+    assert out.loc[0, "quantity"] == -1000.0 and out.loc[0, "price"] == 1.8
+    assert pd.isna(out.loc[1, "quantity"])                 # no mark: left as it was

@@ -135,3 +135,26 @@ def model_marks(key: str, expiry: dt.date, strike: float, pc: str, days: Iterabl
         if s and t > 0:
             out.append((d, bs_price(s, strike, t, rate, div_yield, vol, pc)))
     return out
+
+
+def fill_takeover_units(tx: pd.DataFrame, marks: Dict[str, pd.Series]) -> pd.DataFrame:
+    """A cash takeover paid for the whole holding often comes with no share count on the statement, so the
+    history can't tell what was held before it. Where the holding has an own mark on or before the takeover
+    day, the shares are the payment divided by that price (the takeover price per share)."""
+    if tx is None or tx.empty or not marks:
+        return tx
+    q = pd.to_numeric(tx["quantity"], errors="coerce")
+    is_tko = (tx["tx_type"].eq("sell") & q.isna() & tx["instrument_key"].isin(list(marks))
+              & tx["description"].astype(str).str.lower().str.startswith("takeover"))
+    if not is_tko.any():
+        return tx
+    tx = tx.copy()
+    for i in tx.index[is_tko]:
+        s = marks[tx.at[i, "instrument_key"]]
+        s = s[s.index <= pd.Timestamp(tx.at[i, "trade_date"])]
+        amt = pd.to_numeric(tx.at[i, "amount"], errors="coerce")
+        if s.empty or not s.iloc[-1] or pd.isna(amt):
+            continue
+        tx.at[i, "quantity"] = -round(abs(float(amt)) / float(s.iloc[-1]), 4)
+        tx.at[i, "price"] = float(s.iloc[-1])
+    return tx

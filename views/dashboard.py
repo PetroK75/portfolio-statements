@@ -103,7 +103,7 @@ from core.period_return import month_ends, period_starts  # noqa: E402
 HISTORY_MONTHS = 36
 _starts = period_starts(dt.date.today())
 _ends = month_ends(dt.date.today(), HISTORY_MONTHS)
-_tx_all = db.all_transactions(eng)
+_tx_all = own_marks.fill_takeover_units(db.all_transactions(eng), _own_marks)   # takeovers without a share count
 _since = pd.Timestamp(min(list(_starts.values()) + [_ends[0]]))
 _tx_win = _tx_all[pd.to_datetime(_tx_all["trade_date"]) > _since] if not _tx_all.empty else _tx_all
 # holdings sold in the period need their prices too
