@@ -8,7 +8,9 @@ dividends, coupons and interest count as gain. The return is the Modified Dietz 
 
     gain / (value at the start + money put in, each weighted by the share of the period it was invested)
 
-Cash counts at today's balance throughout: it moves only with exchange rates (plus interest received).
+Cash at the start is today's balance less everything booked since. What came into or left a cash
+account is money put in or taken out (a purchase's cash side cancels the money put into the security),
+except income — dividends, coupons, interest, and payments you labelled 'income' — which is gain.
 Illiquid holdings (net worth only) count at their current valuation throughout, so only exchange
 rates move them. A holding with no price history keeps today's price throughout (only its currency moves)."""
 from __future__ import annotations
@@ -84,6 +86,11 @@ def _num(x) -> float:
     except (TypeError, ValueError):
         return 0.0
     return 0.0 if x != x else x
+
+
+def _is_income(r) -> bool:
+    """A dividend, coupon, interest, fee or tax booked on a holding, or a payment you labelled 'income'."""
+    return r.get("tx_type") in INCOME or str(r.get("category") or "").strip().lower() == "income"
 
 
 def _window(tx: pd.DataFrame, accounts: set, after, until: dict, today) -> pd.DataFrame:
@@ -170,20 +177,44 @@ def liquid_return(lines: pd.DataFrame, tx: pd.DataFrame, start: dt.date, today: 
         if h is not None and pd.Timestamp(h) > pd.Timestamp(start):
             out.short_history.append(a)
 
-    # cash: the balance at the end throughout, moved by exchange rates
+    # cash: the balance at the start is today's less everything booked since (as in lines_at). What came in
+    # or went out is money put in or taken out, except income (dividends, interest, payments labelled
+    # 'income'), which is gain. A purchase's or sale's cash side cancels the security's (below).
+    w_all = _window(tx, accounts, start, as_of, today)
+    by_cash = {}
+    for r in w_all.to_dict("records"):
+        if _num(r["amount"]):
+            by_cash.setdefault((r["account_name"], r["currency"]), []).append(r)
     is_cash = lines["asset_class"].eq("Cash") if not lines.empty else pd.Series(dtype=bool)
+    cash_keys = set()
     for r in lines[is_cash].to_dict("records") if not lines.empty else []:
         v1 = _num(r["market_value"])
         f0 = fx_on(r["quote_ccy"], start)
         q = r["quantity"]
-        v0 = float(q) * f0 if q is not None and q == q and pd.notna(f0) else v1
+        if q is None or q != q or pd.isna(f0):
+            out.start_value += v1
+            out.end_value += v1
+            continue
+        key = (str(r["account"]), r["quote_ccy"])
+        cash_keys.add(key)
+        moved = by_cash.get(key, [])
+        v0 = (float(q) - sum(_num(m["amount"]) for m in moved)) * f0
+        flows = wflows = 0.0
+        for m in moved:
+            if _is_income(m):
+                continue
+            fx = fx_on(m["currency"], m["trade_date"])
+            if pd.notna(fx):
+                flows += _num(m["amount"]) * fx
+                wflows += _num(m["amount"]) * fx * weight(m["trade_date"])
         out.start_value += v0
         out.end_value += v1
-        out.gain += v1 - v0
+        out.flows += flows
+        out.weighted_flows += wflows
+        out.gain += v1 - v0 - flows
 
     # securities, per account and holding: those held at the end, and any traded in the period
-    w = _window(tx, accounts, start, as_of, today)
-    w = w[w["instrument_key"].notna()]
+    w = w_all[w_all["instrument_key"].notna()]
     sec = lines[~is_cash] if not lines.empty else lines
     now_g, w_g = _by_holding(sec, "account"), _by_holding(w, "account_name")
     for acct, k in sorted(set(now_g) | set(w_g), key=lambda x: (x[0], str(x[1]))):
@@ -234,8 +265,8 @@ def liquid_return(lines: pd.DataFrame, tx: pd.DataFrame, start: dt.date, today: 
                     f = q_today * p * fq if pd.notna(p) and pd.notna(fq) else 0.0
                 flows += f
                 wflows += f * weight(d)
-            elif r["tx_type"] in INCOME and amt and pd.notna(fx):
-                income += amt * fx
+            elif r["tx_type"] in INCOME and amt and pd.notna(fx) and (acct, r["currency"]) not in cash_keys:
+                income += amt * fx                             # paid to cash we don't see: count it here
         out.start_value += v0
         out.end_value += v1
         out.flows += flows

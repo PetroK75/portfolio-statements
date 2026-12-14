@@ -137,6 +137,9 @@ df_all = dashframe.build(vp, vc, md, marks, set(gilt_held))
 # illiquid holdings: values from Other holdings, paid in / distributions from payments and manual entries
 from core.payments import ILLIQUID, flows_as_payments, payments_with_defaults  # noqa: E402
 _pay = payments_with_defaults(eng)
+# the returns read each payment's category ('income' is gain, not money put in)
+if not _tx_all.empty and not _pay.empty and "id" in _tx_all:
+    _tx_all = _tx_all.merge(_pay[["id", "category"]].drop_duplicates("id"), on="id", how="left")
 _ill = _pay[_pay["category"] == ILLIQUID][["label", "currency", "amount"]] if not _pay.empty else pd.DataFrame()
 _fl = flows_as_payments(db.read_table(eng, db.manual_flows))
 _flows = pd.concat([x for x in (_ill, _fl[["label", "currency", "amount"]] if not _fl.empty else None)

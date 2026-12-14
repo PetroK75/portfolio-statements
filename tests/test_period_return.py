@@ -58,7 +58,8 @@ def test_sold_out_and_dividends_count():
                       txs(["A", "XX:AAA", "dividend", "2026-03-01", None, 20.0, "EUR"],
                           ["A", "XX:AAA", "sell", "2026-07-02", -100, 1100.0, "EUR"]),
                       START, TODAY, ps, flat_fx)
-    # the cash counts at today's balance throughout, so the gain is the shares' 100 plus the dividend
+    # cash at the start is today's less what came in since (0); the sale's cash cancels the shares' side,
+    # so the gain is the shares' 100 plus the dividend
     assert r.gain == pytest.approx(1100 - 1000 + 20)
 
 
@@ -165,3 +166,23 @@ def test_illiquid_history_and_payments():
     assert n.flows == 200                                  # the 200 paid in is not a gain
     assert n.gain == pytest.approx(200)
     assert n.pct == pytest.approx(200 / (900 + 200 * (TODAY - dt.date(2026, 3, 1)).days / 365))
+
+
+def test_cash_starts_at_its_real_balance_and_income_is_gain():
+    # a bank account: 100 at the start; a 500 loan received, a 250 dividend labelled 'income', 30 spent
+    t = txs(["W", None, "deposit", "2026-05-21", None, 500.0, "EUR"],
+            ["W", None, "deposit", "2026-06-05", None, 250.0, "EUR"],
+            ["W", None, "expense", "2026-08-01", None, -30.0, "EUR"])
+    t["category"] = ["other", "income", "spending"]
+    r = liquid_return(lines(["W", None, "Cash", 820.0, 820.0, "EUR", 820.0]), t, START, TODAY, ps, flat_fx)
+    assert r.start_value == pytest.approx(100)
+    assert r.flows == pytest.approx(500 - 30)            # the loan in, the spending out
+    assert r.gain == pytest.approx(250)                  # the dividend
+
+
+def test_a_purchase_from_cash_is_not_money_put_in():
+    now = lines(["A", "XX:AAA", "Stock", 100, 100, "EUR", 1200.0], ["A", None, "Cash", 450.0, 450.0, "EUR", 450.0])
+    r = liquid_return(now, txs(["A", "XX:AAA", "buy", "2026-07-02", 50, -550.0, "EUR"]), START, TODAY, ps, flat_fx)
+    assert r.start_value == pytest.approx(500 + 1000)    # 50 shares at 10 and the 1000 cash before the purchase
+    assert r.flows == pytest.approx(0)
+    assert r.gain == pytest.approx(1200 + 450 - 1500)
