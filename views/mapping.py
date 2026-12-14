@@ -226,5 +226,5 @@ with st.expander("Add past marks"):
                     days = [d for d in ends if d < until and (opened is None or d >= opened) and (k, d) not in have]
                     rows = own_marks.model_marks(k, exp, float(strike), pc, days, spots[ysym], anchor)
                     n += own_marks.save(eng, ((k, d, px, own_marks.MODEL) for d, px in rows),
-                                        keep_sources=(own_marks.MANUAL, own_marks.APP))
+                                        keep_sources=(own_marks.MANUAL, own_marks.APP, own_marks.STATEMENT))
             st.success(f"Saved {n} model mark(s).")

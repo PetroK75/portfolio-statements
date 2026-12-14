@@ -53,6 +53,58 @@ accounts = Table(
     UniqueConstraint("bank", "account_ref", name="uq_account"),
 )
 
+ledger = Table(                            # closed accounts' cash history (e.g. from a tax workbook): tracing only
+    "ledger", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("tr_id", Integer, nullable=False, unique=True),     # the workbook's own row id (re-imports update)
+    Column("bank", String(40)),
+    Column("account", String(80)),
+    Column("currency", String(3)),
+    Column("trade_date", Date, index=True),
+    Column("value_date", Date),
+    Column("description", Text),
+    Column("amount", Float),
+    Column("balance", Float),
+    Column("gbp_amount", Float),
+    Column("bucket", String(40)),
+    Column("desc1", String(60)),
+    Column("desc2", String(60)),
+    Column("to_from", String(60)),
+    Column("include", String(20)),
+    Column("complete", String(20)),
+    Column("comment", Text),
+    Column("tax_year", String(12)),
+    Column("status", String(12)),
+    Column("source", String(255)),
+)
+
+snapshot_positions = Table(               # holdings as a bank's month-end report shows them (e.g. Saxo options)
+    "snapshot_positions", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("account", String(80), nullable=False),
+    Column("day", Date, nullable=False, index=True),
+    Column("instrument_key", String(80), nullable=False),
+    Column("description", String(255)),
+    Column("quantity", Float),                 # contracts for options, signed (short negative)
+    Column("price", Float),                    # per unit (an option's price per share), quote currency
+    Column("currency", String(3)),
+    Column("market_value", Float),             # as the report gives it, in the report's currency
+    Column("report_currency", String(3)),
+    Column("source", String(255)),
+    UniqueConstraint("account", "day", "instrument_key", name="uq_snapshot_position"),
+)
+
+ledger_links = Table(                      # a move between your own accounts: two sides that belong together
+    "ledger_links", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("ledger_id", Integer, ForeignKey("ledger.id", ondelete="CASCADE"), index=True),
+    Column("other_ledger_id", Integer, ForeignKey("ledger.id", ondelete="CASCADE")),
+    Column("tx_id", Integer, ForeignKey("transactions.id", ondelete="CASCADE")),
+    Column("kind", String(20)),            # 'transfer' (own accounts) | 'origin' note
+    Column("confirmed", Boolean, default=False),
+    Column("note", Text),
+)
+
 imports = Table(
     "imports", metadata,
     Column("id", Integer, primary_key=True, autoincrement=True),
@@ -370,35 +422,48 @@ def _pg_schema_current(engine: Engine) -> bool:
 
 
 def fix_saxo_option_keys(engine: Engine) -> int:
-    """Saxo option trades stored under the shared key 'Saxo:OPTION' get their own contract key (read
-    from the description), so the history knows which contracts were held when. Idempotent."""
+    """Saxo option trades get their own contract key, read from the description, so the history knows which
+    contracts were held when: trades stored under the shared key 'Saxo:OPTION', and keys worked out with an
+    older rule (e.g. the third Friday when that was an exchange holiday and the contract expired on the
+    Thursday). Renamed keys are renamed in saved marks and tickers too. Idempotent."""
     from core.automap import saxo_option_key
-    n = 0
+    n, renamed = 0, {}
     with engine.begin() as conn:
-        rows = conn.execute(select(transactions.c.id, transactions.c.description)
-                            .where(transactions.c.instrument_key == "Saxo:OPTION")).all()
-        for i, d in rows:
+        rows = conn.execute(select(transactions.c.id, transactions.c.instrument_key, transactions.c.description)
+                            .where((transactions.c.instrument_key == "Saxo:OPTION")
+                                   | transactions.c.instrument_key.like("Saxo:OPT:%"))).all()
+        for i, old, d in rows:
             k = saxo_option_key(d or "")
-            if k:
+            if k and k != old:
                 conn.execute(update(transactions).where(transactions.c.id == i).values(instrument_key=k))
                 n += 1
+                if old != "Saxo:OPTION":
+                    renamed[old] = k
+        for old, k in renamed.items():
+            for tbl in (own_marks, ticker_map):
+                taken = {r[0] for r in conn.execute(select(tbl.c.instrument_key).where(tbl.c.instrument_key == k))}
+                if tbl is ticker_map and taken:
+                    conn.execute(delete(tbl).where(tbl.c.instrument_key == old))
+                    continue
+                if tbl is own_marks:
+                    days = [r[0] for r in conn.execute(select(own_marks.c.day).where(own_marks.c.instrument_key == k))]
+                    if days:
+                        conn.execute(delete(own_marks).where(own_marks.c.instrument_key == old,
+                                                             own_marks.c.day.in_(days)))
+                conn.execute(update(tbl).where(tbl.c.instrument_key == old).values(instrument_key=k))
     return n
 
 
 REPAIRED = " (repaired)"
 
 
-def fix_holding_withdrawals(engine: Engine) -> int:
-    """A Swissquote 'Withdrawal' (or 'Deposit') of a holding with no money — e.g. crypto sent to your other
-    account — used to be stored as a cash movement of 0 ('Withdrawal: BTC'), so the coins never left the
-    account. Turn each into the holding moving out (in) of the account: all the units of that symbol held
-    in the account on that day (a deposit: none can be known, so it's left alone). If the same move was
-    imported since by the fixed reader, the repaired copy is dropped instead. Idempotent; returns the
-    number of rows changed."""
-    n = 0
+def holding_withdrawal_plan(engine: Engine) -> list:
+    """For each holding withdrawal still stored as a cash movement of 0 ('Withdrawal: BTC'): the holding
+    it moves and how many units (all held in the account that day), or why it can't be worked out."""
     t = transactions
     moves = ("buy", "sell", "transfer_in", "transfer_out", "corporate_action")
-    with engine.begin() as conn:
+    out = []
+    with engine.connect() as conn:
         rows = conn.execute(select(t.c.id, t.c.account_id, t.c.trade_date, t.c.description)
                             .where(t.c.tx_type == "withdrawal", t.c.amount == 0, t.c.instrument_key.is_(None),
                                    t.c.description.like("Withdrawal: %"))).all()
@@ -407,17 +472,34 @@ def fix_holding_withdrawals(engine: Engine) -> int:
             keys = {k for (k,) in conn.execute(select(t.c.instrument_key).distinct()
                                                .where(t.c.account_id == acct, t.c.symbol == sym,
                                                       t.c.instrument_key.isnot(None)))}
+            rec = dict(id=i, account_id=acct, trade_date=d, symbol=sym, key=None, units=None, reason="")
             if len(keys) != 1:
-                continue
-            key = keys.pop()
-            held = sum(q or 0.0 for (q,) in conn.execute(
-                select(t.c.quantity).where(t.c.account_id == acct, t.c.instrument_key == key,
-                                           t.c.trade_date <= d, t.c.tx_type.in_(moves))))
-            if held <= 1e-12:
-                continue
-            conn.execute(update(t).where(t.c.id == i).values(
-                tx_type="transfer_out", instrument_key=key, symbol=sym, quantity=-held,
-                description=f"Withdrawal: {held:g} {sym}{REPAIRED}"))
+                rec["reason"] = f"{len(keys)} holdings called {sym} in this account"
+            else:
+                rec["key"] = next(iter(keys))
+                rec["units"] = sum(q or 0.0 for (q,) in conn.execute(
+                    select(t.c.quantity).where(t.c.account_id == acct, t.c.instrument_key == rec["key"],
+                                               t.c.trade_date <= d, t.c.tx_type.in_(moves))))
+                if rec["units"] <= 1e-12:
+                    rec["reason"] = f"no {sym} held in this account on that day"
+            out.append(rec)
+    return out
+
+
+def fix_holding_withdrawals(engine: Engine) -> int:
+    """A Swissquote 'Withdrawal' (or 'Deposit') of a holding with no money — e.g. crypto sent to your other
+    account — used to be stored as a cash movement of 0 ('Withdrawal: BTC'), so the coins never left the
+    account. Turn each into the holding moving out of the account: all the units of that symbol held in
+    the account that day. If the same move was imported since by the fixed reader, the repaired copy is
+    dropped instead. Idempotent; returns the number of rows changed."""
+    n = 0
+    t = transactions
+    plan = [p for p in holding_withdrawal_plan(engine) if not p["reason"]]
+    with engine.begin() as conn:
+        for p in plan:
+            conn.execute(update(t).where(t.c.id == p["id"]).values(
+                tx_type="transfer_out", instrument_key=p["key"], symbol=p["symbol"], quantity=-p["units"],
+                description=f"Withdrawal: {p['units']:g} {p['symbol']}{REPAIRED}"))
             n += 1
         # a later re-import of the same statement brings the move in again: keep that one
         rep = conn.execute(select(t.c.id, t.c.account_id, t.c.trade_date, t.c.instrument_key, t.c.quantity)
@@ -433,12 +515,19 @@ def fix_holding_withdrawals(engine: Engine) -> int:
     return n
 
 
-def _repairs(engine: Engine) -> None:
+def _repairs(engine: Engine) -> dict:
+    """Run every repair; {repair: rows changed, or the error}."""
+    out = {}
     for fix in (fix_saxo_option_keys, fix_holding_withdrawals):
         try:
-            fix(engine)
+            out[fix.__name__] = fix(engine)
         except Exception as e:  # noqa: BLE001 - a repair never stops the app
+            out[fix.__name__] = f"failed: {type(e).__name__}: {e}"
             print(f"[db] {fix.__name__} failed: {e!r}")
+    return out
+
+
+run_repairs = _repairs
 
 
 def init_schema(engine: Engine) -> None:

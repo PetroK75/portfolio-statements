@@ -18,7 +18,7 @@ from sqlalchemy.engine import Engine
 
 from core import db
 
-APP, MODEL, MANUAL = "app mark", "model", "manual"
+APP, MODEL, MANUAL, STATEMENT = "app mark", "model", "manual", "statement"
 
 
 def series(engine: Engine) -> Dict[str, pd.Series]:

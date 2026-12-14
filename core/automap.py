@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Callable, List, Optional
 
 import pandas as pd
@@ -58,8 +58,31 @@ def saxo_option_key(description: str) -> Optional[str]:
     if not und:
         return None
     first = datetime.strptime(m["mon"] + m["yr"], "%b%Y").date()
-    third_friday = first.replace(day=1 + (4 - first.weekday()) % 7 + 14)
-    return f"Saxo:OPT:{und}:{third_friday.isoformat()}:{float(m['strike']):g}:{m['pc']}"
+    return f"Saxo:OPT:{und}:{monthly_expiry(first).isoformat()}:{float(m['strike']):g}:{m['pc']}"
+
+
+def _easter(y: int) -> date:
+    a, b, c = y % 19, y // 100, y % 100
+    d, e = b // 4, b % 4
+    g = (8 * b + 13) // 25
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    l_ = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l_) // 451
+    month = (h + l_ - 7 * m + 114) // 31
+    return date(y, month, (h + l_ - 7 * m + 114) % 31 + 1)
+
+
+def monthly_expiry(first_of_month: date) -> date:
+    """US index options' monthly expiry: the third Friday, or the Thursday before it when the exchange is
+    closed that Friday (Good Friday; Juneteenth from 2022; New Year's Day, 4 July and Christmas when they
+    fall on it)."""
+    fri = first_of_month.replace(day=1 + (4 - first_of_month.weekday()) % 7 + 14)
+    y = fri.year
+    closed = {_easter(y) - timedelta(days=2), date(y, 1, 1), date(y, 7, 4), date(y, 12, 25)}
+    if y >= 2022:
+        closed.add(date(y, 6, 19))
+    return fri - timedelta(days=1) if fri in closed else fri
 
 
 def option_parts(instrument_key: str):

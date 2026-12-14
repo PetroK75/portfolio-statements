@@ -54,6 +54,7 @@ pg = st.navigation({
         st.Page("views/funds.py", title="Private funds", icon="🏛️"),
         st.Page("views/payments.py", title="Payments", icon="💸"),
         st.Page("views/tax.py", title="Tax (UK)", icon="🧾"),
+        st.Page("views/history.py", title="Long-term history", icon="🕰️"),
     ],
     "Data & settings": [
         st.Page("views/import_statement.py", title="Import statement", icon="📥"),
