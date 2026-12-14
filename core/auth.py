@@ -1,6 +1,6 @@
 """App password gate. Viewer restriction by email is configured separately in
-Streamlit Community Cloud (app → Settings → Sharing) when the plan allows a
-private app; this password applies either way."""
+Streamlit Community Cloud (app → Settings → Sharing). On a private app the password
+can be switched off: set `[app] password_required = false` in Streamlit Secrets."""
 from __future__ import annotations
 
 import hmac
@@ -14,6 +14,9 @@ LOCKOUT_SECONDS = 300
 
 def require_password() -> None:
     if st.session_state.get("authed"):
+        return
+    if str(st.secrets.get("app", {}).get("password_required", True)).strip().lower() in ("false", "0", "no"):
+        st.session_state["authed"] = True       # a private app: Streamlit's sign-in is the gate
         return
 
     expected = st.secrets.get("app", {}).get("password")
