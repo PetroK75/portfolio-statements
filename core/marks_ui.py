@@ -120,11 +120,30 @@ def _history_dialog(engine, item_id: int, label: str, ccy: str, key: str) -> Non
                                                                   required=True),
                            "notes": st.column_config.TextColumn("notes")})
     if ed is not None and st.button("Save history", type="primary", key=f"{key}_{item_id}_save"):
-        latest = db.save_valuation_history(engine, item_id, ed)
-        cur = marks.table(engine)
-        cur = cur[cur["id"] == item_id]
-        if latest and (cur.empty or pd.isna(cur["valued_on"].iloc[0])
-                       or pd.Timestamp(cur["valued_on"].iloc[0]).date() <= latest[0]):
-            marks.set_value(engine, item_id, latest[1], latest[0])   # the latest value is the current one
-        st.success("Saved.")
-        st.rerun()
+        _save(engine, item_id, ed)
+    with st.expander("Paste rows"):
+        txt = st.text_area("One row per line: date, value (optionally notes), separated by tab or ;",
+                           key=f"{key}_{item_id}_paste", height=160,
+                           placeholder="2026-03-31\t1000\n31/12/2025; 950")
+        replace = st.checkbox("Replace the whole history with these rows", key=f"{key}_{item_id}_repl")
+        if st.button("Add rows", key=f"{key}_{item_id}_add"):
+            new, bad = marks.parse_history(txt)
+            if bad:
+                st.error("Couldn't read: " + " | ".join(bad[:5]))
+            elif new:
+                old = [] if replace else rows.to_dict("records")
+                days = {r["valued_on"] for r in new}
+                keep = [r for r in old if r["valued_on"] not in days]
+                _save(engine, item_id, pd.DataFrame(keep + new))
+
+
+def _save(engine, item_id: int, rows: pd.DataFrame) -> None:
+    from core import db
+    latest = db.save_valuation_history(engine, item_id, rows)
+    cur = marks.table(engine, with_funds=True)
+    cur = cur[cur["id"] == item_id]
+    if latest and (cur.empty or pd.isna(cur["valued_on"].iloc[0])
+                   or pd.Timestamp(cur["valued_on"].iloc[0]).date() <= latest[0]):
+        marks.set_value(engine, item_id, latest[1], latest[0])   # the latest value is the current one
+    st.success("Saved.")
+    st.rerun()

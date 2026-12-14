@@ -44,3 +44,12 @@ def test_set_currency_keeps_amounts(tmp_path):
     marks.set_currency(eng, i, "gbp")
     r = db.read_table(eng, db.manual_items).set_index("label").loc["Property Fund"]
     assert r["currency"] == "GBP" and r["value"] == 100000.0
+
+
+def test_parse_history_reads_pasted_rows():
+    import datetime as dt
+    from core.marks import parse_history
+    rows, bad = parse_history("2026-11-30\t1000.50\n31/03/2026; 2,500.25; q1\nnot a row\n2025-12-31, 750")
+    assert [r["valued_on"] for r in rows] == [dt.date(2026, 11, 30), dt.date(2026, 3, 31), dt.date(2025, 12, 31)]
+    assert [r["value"] for r in rows] == [1000.50, 2500.25, 750.0]
+    assert rows[1]["notes"] == "q1" and bad == ["not a row"]

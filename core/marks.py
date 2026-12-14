@@ -74,3 +74,26 @@ def set_currency(engine, item_id: int, ccy: str) -> None:
     currency), so use this to correct a wrong currency, not to convert."""
     with engine.begin() as conn:
         conn.execute(update(db.manual_items).where(db.manual_items.c.id == item_id).values(currency=ccy.upper()))
+
+
+def parse_history(text: str):
+    """Pasted valuation rows: 'date, value' (and optional notes) per line, separated by tab or
+    semicolon (or a comma when there is neither). Dates as 2026-03-31 or 31/03/2026; values may
+    have thousands separators. Returns (rows, lines that couldn't be read)."""
+    import re
+    from core.own_marks import _day
+    rows, bad = [], []
+    for line in (text or "").splitlines():
+        if not line.strip():
+            continue
+        parts = [p.strip() for p in re.split(r"[;\t]" if re.search(r"[;\t]", line) else r",(?!\d{3}\b)", line)]
+        d = _day(parts[0]) if parts else None
+        try:
+            v = float(parts[1].replace(",", "").replace("'", "").replace(" ", "")) if len(parts) > 1 else None
+        except ValueError:
+            v = None
+        if d is None or v is None:
+            bad.append(line)
+            continue
+        rows.append({"valued_on": d, "value": v, "notes": parts[2] if len(parts) > 2 and parts[2] else None})
+    return rows, bad
