@@ -618,36 +618,80 @@ def period_breakdown(parts_of=("net_worth", "liquid")):
                    "a gain) + gain. The return is the gain on what was invested over the period.")
 
 
-def _by_account(start_d) -> pd.DataFrame:
-    """Start, money in / out, gain and end since start_d, per statement account and per Other-holdings account."""
+def _by_account(start_d, end_d=None) -> pd.DataFrame:
+    """Start, money in / out, gain and end from start_d to end_d (today if not given), per statement account
+    and per Other-holdings account."""
     from core.period_return import PeriodReturn, illiquid_value, lines_at, liquid_return, memoized, with_illiquid
     (price_series, fx), today = memoized(_price_series, _fx), dt.date.today()
+    end_d = end_d or today
     rows = []
     for a in sorted(df["account"].astype(str).unique()) if not df.empty else []:
         ln = df[df["account"].astype(str) == a]
-        r = liquid_return(ln, _tx_all, start_d, today, price_series, fx, as_of=_as_of, history_from=_hist_from)
+        ln_end = ln if end_d == today else lines_at(ln, _tx_all, end_d, today, price_series, fx, _as_of)
+        r = liquid_return(ln_end, _tx_all, start_d, end_d, price_series, fx, as_of=_as_of, history_from=_hist_from)
         s = float(lines_at(ln, _tx_all, start_d, today, price_series, fx, _as_of)["market_value"].fillna(0).sum())
-        e = float(ln["market_value"].fillna(0).sum())
+        e = float(ln_end["market_value"].fillna(0).sum())
         rows.append(dict(account=a, kind="statements", start=s, flows=e - s - r.gain, gain=r.gain, end=e, ret=r.pct))
     if not il_all.empty:
         for a, il in il_all.groupby(il_all["account"].astype(str)):
-            r = with_illiquid(PeriodReturn(start=start_d), il, fx, _ill_hist, _ill_flows)
+            r = with_illiquid(PeriodReturn(start=start_d), il, fx, _ill_hist, _ill_flows, end=end_d)
             s = e = 0.0
             for x in il.to_dict("records"):
-                f0, f1 = fx(x["currency"], start_d), fx(x["currency"], today)
+                f0, f1 = fx(x["currency"], start_d), fx(x["currency"], end_d)
                 if pd.notna(f0) and pd.notna(f1):
                     s += illiquid_value(x.get("item_id"), float(x["net_local"] or 0), _ill_hist, _ill_flows, start_d) * f0
-                    e += illiquid_value(x.get("item_id"), float(x["net_local"] or 0), _ill_hist, _ill_flows, today) * f1
+                    e += illiquid_value(x.get("item_id"), float(x["net_local"] or 0), _ill_hist, _ill_flows, end_d) * f1
             rows.append(dict(account=a, kind="other holdings", start=s, flows=e - s - r.gain, gain=r.gain, end=e,
                              ret=r.pct))
     return pd.DataFrame(rows)
 
 
+def _by_account_years() -> pd.DataFrame:
+    """Gain per account in each calendar year of the last 36 months (the first and last ones part-years)."""
+    today = dt.date.today()
+    start = _ends[0]
+    cuts = [start] + [dt.date(y, 12, 31) for y in range(start.year + (start.month == 12), today.year)] + [today]
+    cols = {}
+    for a, b in zip(cuts[:-1], cuts[1:]):
+        if b <= a:
+            continue
+        t = _by_account(a, b)
+        if t.empty:
+            continue
+        label = str(b.year) if b != today else f"{b.year} to date"
+        if a.year == b.year and a.month != 12 and b != today:
+            label = f"{a:%b}–{b:%b %Y}"
+        if a == start and a.month == 11:
+            label = f"Dec {a.year}" if b.year == a.year else label
+        cols[label] = t.set_index(["account", "kind"])["gain"]
+    out = pd.DataFrame(cols).fillna(0.0)
+    out["total"] = out.sum(axis=1)
+    return out.reset_index()
+
+
 def period_by_account():
-    """The year-to-date (or last-12-months) breakdown per account, to compare with your own records."""
+    """The year-to-date (or last-12-months, or per-year) breakdown per account, to compare with your own records."""
     with st.expander("By account"):
-        pick = st.radio("Period", ["Year to date", "Last 12 months"], horizontal=True, key="by_acct_period",
-                        label_visibility="collapsed")
+        pick = st.radio("Period", ["Year to date", "Last 12 months", "Per year (36 months)"], horizontal=True,
+                        key="by_acct_period", label_visibility="collapsed")
+        if pick == "Per year (36 months)":
+            try:
+                y = _by_account_years()
+            except Exception as e:               # a breakdown must never stop the page
+                st.caption(f"Couldn't work out the accounts: {e}")
+                return
+            if y.empty:
+                return
+            y = y.sort_values(["kind", "total"], ascending=[False, False])
+            num = [c for c in y.columns if c not in ("account", "kind")]
+            tot = {"account": "Total", "kind": "", **{c: y[c].sum() for c in num}}
+            y = pd.concat([y, pd.DataFrame([tot])], ignore_index=True)
+            show = pd.DataFrame({"account": y["account"], "": y["kind"]})
+            for c in num:
+                show[c] = y[c].map(money)
+            st.dataframe(show, hide_index=True, width="stretch")
+            st.caption(f"Gain (net of money in or out) per account in each year since {_ends[0]:%d %b %Y}.")
+            return
         start_d = _starts["ytd" if pick == "Year to date" else "ltm"]
         try:
             t = _by_account(start_d)
