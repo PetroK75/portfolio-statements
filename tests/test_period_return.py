@@ -200,3 +200,25 @@ def test_staking_rewards_are_gain_but_a_large_crypto_deposit_is_money_in():
     assert big.flows == pytest.approx(1100)
     other = run(2, "Securities transfer - In: 2 AAA")  # not a crypto deposit: money put in
     assert other.flows == pytest.approx(22)
+
+
+def test_a_currency_emptied_by_the_last_statement_still_counts_in_the_past():
+    import datetime as dt
+    import pandas as pd
+    from core.period_return import liquid_return, lines_at
+    today = dt.date(2025, 6, 30)
+    lines = pd.DataFrame([dict(account="A", instrument_key=None, asset_class="Cash", units=10.0, quantity=10.0,
+                               quote_ccy="GBP", market_value=10.0)])
+    tx = pd.DataFrame([
+        dict(account_name="A", instrument_key=None, tx_type="deposit", trade_date=dt.date(2025, 1, 10),
+             quantity=None, amount=1000.0, currency="EUR"),
+        dict(account_name="A", instrument_key=None, tx_type="interest", trade_date=dt.date(2025, 3, 5),
+             quantity=None, amount=20.0, currency="EUR"),
+        dict(account_name="A", instrument_key=None, tx_type="withdrawal", trade_date=dt.date(2025, 5, 20),
+             quantity=None, amount=-1020.0, currency="EUR")])
+    fx = lambda c, d: 1.0  # noqa: E731
+    ps = lambda k: (None, None)  # noqa: E731
+    then = lines_at(lines, tx, dt.date(2025, 4, 30), today, ps, fx)
+    assert then["market_value"].sum() == 1030.0           # the euros held then are there
+    r = liquid_return(lines, tx, dt.date(2024, 12, 31), today, ps, fx)
+    assert round(r.gain, 2) == 20.0                         # the interest is the gain; deposits are not

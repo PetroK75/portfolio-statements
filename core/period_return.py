@@ -175,6 +175,30 @@ def _traded_price(moved: list, mult: float):
     return sum(abs(_num(r["amount"])) for r in t) / sum(abs(_num(r["quantity"])) for r in t) / mult, t[0]["currency"]
 
 
+def with_emptied_cash(lines: pd.DataFrame, tx: pd.DataFrame) -> pd.DataFrame:
+    """Today's lines plus a zero cash line for each currency an account has moved money in but holds none
+    of today (its latest statement lists no balance in it), so that currency's past balances are rebuilt
+    from the transactions like the others. Only for accounts whose statements carry cash at all."""
+    if lines is None or lines.empty or tx is None or tx.empty or "asset_class" not in lines:
+        return lines
+    cash = lines[lines["asset_class"].eq("Cash")]
+    if cash.empty:
+        return lines
+    have = set(zip(cash["account"].astype(str), cash["quote_ccy"].astype(str)))
+    accts = set(cash["account"].astype(str))
+    t = tx[tx["account_name"].astype(str).isin(accts)]
+    t = t[pd.to_numeric(t["amount"], errors="coerce").fillna(0) != 0]
+    extra = [dict(account=a, instrument_key=None, asset_class="Cash", units=0.0, quantity=0.0, quote_ccy=c,
+                  market_value=0.0)
+             for a, c in sorted(set(zip(t["account_name"].astype(str), t["currency"].astype(str))) - have)]
+    if not extra:
+        return lines
+    acct_of = {str(a): a for a in cash["account"]}
+    for e in extra:
+        e["account"] = acct_of.get(e["account"], e["account"])
+    return pd.concat([lines, pd.DataFrame(extra)], ignore_index=True)
+
+
 def liquid_return(lines: pd.DataFrame, tx: pd.DataFrame, start: dt.date, today: dt.date,
                   price_series: Callable[[str], tuple], fx_on: Callable[[str, object], float],
                   as_of: Dict[str, dt.date] = None, history_from: Dict[str, dt.date] = None) -> PeriodReturn:
@@ -189,7 +213,7 @@ def liquid_return(lines: pd.DataFrame, tx: pd.DataFrame, start: dt.date, today: 
     t_end = (pd.Timestamp(today) - pd.Timestamp(start)).days or 1
     weight = lambda d: max(0.0, (pd.Timestamp(today) - pd.Timestamp(d)).days / t_end)  # noqa: E731
 
-    lines = lines if lines is not None else pd.DataFrame()
+    lines = with_emptied_cash(lines if lines is not None else pd.DataFrame(), tx)
     accounts = set(lines["account"].astype(str)) if not lines.empty else set()
     for a in sorted(accounts):
         h = history_from.get(a)
@@ -361,6 +385,7 @@ def lines_at(lines: pd.DataFrame, tx: pd.DataFrame, when: dt.date, today: dt.dat
     cols = ["account", "instrument_key", "asset_class", "units", "quantity", "quote_ccy", "market_value"]
     if lines is None or lines.empty:
         return pd.DataFrame(columns=cols)
+    lines = with_emptied_cash(lines, tx)
     accounts = set(lines["account"].astype(str))
     w = _window(tx, accounts, when, as_of, today)
     rows = []
