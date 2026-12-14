@@ -385,19 +385,73 @@ def fix_saxo_option_keys(engine: Engine) -> int:
     return n
 
 
+REPAIRED = " (repaired)"
+
+
+def fix_holding_withdrawals(engine: Engine) -> int:
+    """A Swissquote 'Withdrawal' (or 'Deposit') of a holding with no money — e.g. crypto sent to your other
+    account — used to be stored as a cash movement of 0 ('Withdrawal: BTC'), so the coins never left the
+    account. Turn each into the holding moving out (in) of the account: all the units of that symbol held
+    in the account on that day (a deposit: none can be known, so it's left alone). If the same move was
+    imported since by the fixed reader, the repaired copy is dropped instead. Idempotent; returns the
+    number of rows changed."""
+    n = 0
+    t = transactions
+    moves = ("buy", "sell", "transfer_in", "transfer_out", "corporate_action")
+    with engine.begin() as conn:
+        rows = conn.execute(select(t.c.id, t.c.account_id, t.c.trade_date, t.c.description)
+                            .where(t.c.tx_type == "withdrawal", t.c.amount == 0, t.c.instrument_key.is_(None),
+                                   t.c.description.like("Withdrawal: %"))).all()
+        for i, acct, d, desc in rows:
+            sym = desc.split(": ", 1)[1].strip()
+            keys = {k for (k,) in conn.execute(select(t.c.instrument_key).distinct()
+                                               .where(t.c.account_id == acct, t.c.symbol == sym,
+                                                      t.c.instrument_key.isnot(None)))}
+            if len(keys) != 1:
+                continue
+            key = keys.pop()
+            held = sum(q or 0.0 for (q,) in conn.execute(
+                select(t.c.quantity).where(t.c.account_id == acct, t.c.instrument_key == key,
+                                           t.c.trade_date <= d, t.c.tx_type.in_(moves))))
+            if held <= 1e-12:
+                continue
+            conn.execute(update(t).where(t.c.id == i).values(
+                tx_type="transfer_out", instrument_key=key, symbol=sym, quantity=-held,
+                description=f"Withdrawal: {held:g} {sym}{REPAIRED}"))
+            n += 1
+        # a later re-import of the same statement brings the move in again: keep that one
+        rep = conn.execute(select(t.c.id, t.c.account_id, t.c.trade_date, t.c.instrument_key, t.c.quantity)
+                           .where(t.c.tx_type == "transfer_out", t.c.description.like(f"%{REPAIRED}"))).all()
+        for i, acct, d, key, q in rep:
+            twin = conn.execute(select(t.c.id).where(
+                t.c.account_id == acct, t.c.trade_date == d, t.c.instrument_key == key, t.c.id != i,
+                t.c.tx_type == "transfer_out", t.c.description.like("Withdrawal: %"),
+                t.c.description.notlike(f"%{REPAIRED}"))).first()
+            if twin is not None:
+                conn.execute(delete(t).where(t.c.id == i))
+                n += 1
+    return n
+
+
+def _repairs(engine: Engine) -> None:
+    for fix in (fix_saxo_option_keys, fix_holding_withdrawals):
+        try:
+            fix(engine)
+        except Exception as e:  # noqa: BLE001 - a repair never stops the app
+            print(f"[db] {fix.__name__} failed: {e!r}")
+
+
 def init_schema(engine: Engine) -> None:
     if engine.dialect.name == "postgresql":
         try:
             if _pg_schema_current(engine):
+                _repairs(engine)             # cheap, and must run even when the schema is already current
                 return
         except Exception as e:  # noqa: BLE001 - the full check below is always safe
             print(f"[db] quick schema check failed ({type(e).__name__}), running the full check")
     metadata.create_all(engine)
     _add_missing_columns(engine)
-    try:
-        fix_saxo_option_keys(engine)
-    except Exception as e:  # noqa: BLE001 - never stops the app
-        print(f"[db] option keys not updated: {e!r}")
+    _repairs(engine)
     if engine.dialect.name == "postgresql":
         with engine.begin() as conn:
             for name in ALL_TABLES:
