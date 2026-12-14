@@ -345,7 +345,9 @@ def save_table(engine, df: pd.DataFrame, source: str) -> int:
             conn.execute(delete(t).where(and_(t.c.account == acct, t.c.day == day)))
         n = 0
         for i, r in enumerate(df.to_dict("records")):
-            key = r["instrument_key"] or f"{r['kind']}:{r['currency'] or ''}:{i}"
+            r = {k: (None if v is None or (isinstance(v, float) and v != v) else v) for k, v in r.items()}
+            key = r["instrument_key"] if isinstance(r["instrument_key"], str) and r["instrument_key"] else \
+                f"{r['kind']}:{r['currency'] or ''}:{i}"
             conn.execute(insert(t).values(account=r["account"], day=r["day"], instrument_key=key[:80],
                                           description=(r["description"] or "")[:255], quantity=r["quantity"],
                                           price=r["price"], currency=r["currency"], market_value=r["value"],

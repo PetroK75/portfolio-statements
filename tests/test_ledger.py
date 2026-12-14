@@ -90,3 +90,16 @@ def test_snapshot_prices_in_pence_are_put_in_pounds():
     snapshots.save_table(eng, snapshots.parse_table(snapshots.to_table([rep])), "t")
     pts, _ = snapshots.price_points(eng)
     assert abs(pts["JE0000000001"].iloc[0] - 2.836) < 1e-9
+
+
+def test_snapshot_table_saves_rows_with_empty_cells_as_nan():
+    import numpy as np
+    import pandas as pd
+    from core import snapshots
+    df = pd.DataFrame([dict(account="B", day=dt.date(2025, 1, 31), kind="cash total", instrument_key=np.nan,
+                            quantity=np.nan, price=np.nan, currency=np.nan, value=10.0, description=np.nan)])
+    eng = create_engine("sqlite://")
+    db.init_schema(eng)
+    assert snapshots.save_table(eng, df, "t") == 1
+    t = snapshots.table(eng)
+    assert t["quantity"].isna().all() and t["market_value"].iloc[0] == 10.0
