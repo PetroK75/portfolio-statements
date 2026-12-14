@@ -52,3 +52,41 @@ def test_reads_every_row_and_reimport_keeps_ids():
     assert len(db.read_table(eng, db.ledger_links)) == 1
     s = ledger.summary(t)
     assert list(s["rows"]) == [1, 1]
+
+
+def test_snapshot_table_roundtrip_and_price_merge():
+    import pandas as pd
+    from core import snapshots
+    rep = {"day": dt.date(2025, 6, 30), "account": "Bank 1", "currency": "EUR", "total": 150.0,
+           "rows": [dict(instrument_key="XX0000000001", description="Acme", kind="security", quantity=10.0,
+                         price=10.0, currency="USD", value=100.0),
+                    dict(instrument_key=None, description="Cash EUR", kind="cash", quantity=50.0, price=1.0,
+                         currency="EUR", value=50.0)]}
+    df = snapshots.parse_table(snapshots.to_table([rep]))
+    assert len(df) == 3 and list(df["kind"]) == ["total", "security", "cash"]
+    eng = create_engine("sqlite://")
+    db.init_schema(eng)
+    assert snapshots.save_table(eng, df, "t") == 3
+    pts, ccy = snapshots.price_points(eng)
+    assert list(pts) == ["XX0000000001"] and ccy["XX0000000001"] == "USD"
+    mkt = pd.Series([9.0, 9.5, 9.8], index=pd.to_datetime(["2025-06-27", "2025-06-30", "2025-07-01"]))
+    fx = lambda c, d: 1.0  # noqa: E731
+    s, c = snapshots.merge_points(mkt, "USD", pts["XX0000000001"], "USD", fx)
+    assert s.loc["2025-06-30"] == 10.0 and s.loc["2025-07-01"] == 9.8 and c == "USD"
+    pence = pd.Series([1000.0], index=pd.to_datetime(["2025-06-30"]))      # 100x the market price: pence
+    assert snapshots.merge_points(mkt, "USD", pence, "USD", fx)[0].loc["2025-06-30"] == 10.0
+    odd = pd.Series([30.0], index=pd.to_datetime(["2025-06-30"]))          # 3x away: left out
+    assert snapshots.merge_points(mkt, "USD", odd, "USD", fx)[0].loc["2025-06-30"] == 9.5
+
+
+def test_snapshot_prices_in_pence_are_put_in_pounds():
+    import pandas as pd
+    from core import snapshots
+    rep = {"day": dt.date(2025, 6, 30), "account": "Bank 1", "currency": "EUR", "total": 100.0,
+           "rows": [dict(instrument_key="JE0000000001", description="Gl", kind="security", quantity=1000.0,
+                         price=283.6, currency="GBP", value=3300.0)]}        # 1,000 x £2.836 ≈ €3,300
+    eng = create_engine("sqlite://")
+    db.init_schema(eng)
+    snapshots.save_table(eng, snapshots.parse_table(snapshots.to_table([rep])), "t")
+    pts, _ = snapshots.price_points(eng)
+    assert abs(pts["JE0000000001"].iloc[0] - 2.836) < 1e-9

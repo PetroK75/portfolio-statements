@@ -91,6 +91,7 @@ snapshot_positions = Table(               # holdings as a bank's month-end repor
     Column("market_value", Float),             # as the report gives it, in the report's currency
     Column("report_currency", String(3)),
     Column("source", String(255)),
+    Column("kind", String(20)),                # security | crypto | option | cash | cash total | accruals | total …
     UniqueConstraint("account", "day", "instrument_key", name="uq_snapshot_position"),
 )
 

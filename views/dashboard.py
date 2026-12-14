@@ -93,6 +93,11 @@ try:
     _own_marks = own_marks.series(eng)
 except Exception:  # noqa: BLE001
     _own_marks = {}
+try:    # the banks' month-end prices (Long-term history → month-end reports): the history uses them
+    from core import snapshots as _snapshots
+    _snap_px, _snap_ccy = _snapshots.price_points(eng)
+except Exception:  # noqa: BLE001
+    _snap_px, _snap_ccy = {}, {}
 ccys = set(pos.get("currency", [])) | set(cash.get("currency", [])) | set(manual.get("currency", []))
 ccys |= set(ovr["currency"].dropna()) if not ovr.empty and "currency" in ovr else set()
 ccys |= {("GBP" if c == "GBp" else c) for c in qccy.values() if c}
@@ -407,7 +412,7 @@ with mv_tab:
 _div = {k: float(d or 1.0) for k, d in zip(tmap.get("instrument_key", []), tmap.get("price_divisor", []))}
 
 
-def _price_series(k):
+def _market_series(k):
     """Daily closes of a holding in its quote currency (pence quotes in pounds), or (None, None)."""
     t = tick_of.get(k)
     if not t or t == automap.NO_PRICE or t not in closes.columns or not closes[t].notna().any():
@@ -418,6 +423,17 @@ def _price_series(k):
     if qc == "GBp":
         qc, d = "GBP", 100.0
     return closes[t] / d, (qc.upper() if qc else None)
+
+
+def _price_series(k):
+    """A holding's prices for the history: market data, with the banks' own month-end prices (from the
+    month-end reports on Long-term history) on the days they were reported."""
+    s, qc = _market_series(k)
+    pts = _snap_px.get(k)
+    if pts is None or pts.empty or automap.option_parts(k):
+        return s, qc
+    from core.snapshots import merge_points
+    return merge_points(s, qc, pts, _snap_ccy.get(k), _fx)
 
 
 _quote_of = ({r.instrument_key: r.quote_ccy for r in df_all.itertuples() if isinstance(r.instrument_key, str)}

@@ -58,8 +58,30 @@ if reps and st.button("Save the reports"):
         m += 1
     st.cache_data.clear()
     st.success(f"Saved {m} report(s), {n} option holding(s).")
+with st.expander("Month-end table (all banks, as one paste or file)"):
+    st.caption("The month-end reports turned into one table, one line per holding per month-end: "
+               "account;day;kind;holding;quantity;price;currency;value;description. Saving replaces the saved rows "
+               "of each account and month-end in it. The history then uses these prices on those days.")
+    tab_txt = st.text_area("Table", key="snap_table_text", height=150, label_visibility="collapsed")
+    tab_file = st.file_uploader("…or the table as a file (CSV)", type=["csv", "txt"], key="snap_table_file")
+    if st.button("Save the table", disabled=not (tab_txt.strip() or tab_file)):
+        from core import snapshots as _s
+        raw = tab_file.getvalue().decode("utf-8") if tab_file else tab_txt
+        df = _s.parse_table(raw)
+        n = _s.save_table(eng, df, tab_file.name if tab_file else "pasted table")
+        st.cache_data.clear()
+        st.success(f"Saved {n:,} rows: {df['day'].nunique() if not df.empty else 0} month-ends, "
+                   f"{df['account'].nunique() if not df.empty else 0} accounts.")
 from core import snapshots as _snap
 snap = _snap.table(eng)
+if not snap.empty:
+    _k = snap["kind"].fillna("option")
+    _g = snap[_k == "total"].groupby("account")["day"].agg(["count", "min", "max"]).reset_index()
+    if not _g.empty:
+        _g.columns = ["account", "month-ends", "first", "last"]
+        st.caption("Month-end reports saved:")
+        st.dataframe(_g, hide_index=True, width="stretch")
+    snap = snap[_k == "option"]
 if not snap.empty:
     chk = _snap.check_against_trades(snap, db.all_transactions(eng))
     st.caption(f"{snap['day'].nunique()} month-ends saved, {snap['day'].min()} → {snap['day'].max()}, "
