@@ -19,7 +19,7 @@ if st.session_state.get("_code") != _CODE:          # objects made by the old co
     st.session_state.pop("batch", None)
     st.session_state["_code"] = _CODE
 
-from core.auth import require_password  # noqa: E402
+from core.auth import password_on, require_password  # noqa: E402
 from core.state import REPORTING_CURRENCIES  # noqa: E402
 
 st.set_page_config(page_title="Portfolio", page_icon="📈", layout="wide")
@@ -35,7 +35,7 @@ with st.sidebar:
         st.rerun()
     if st.button("Refresh prices"):
         st.cache_data.clear()
-    if st.button("Lock"):
+    if password_on() and st.button("Lock"):                # no lock when the password is off
         st.session_state.clear()
         st.rerun()
 

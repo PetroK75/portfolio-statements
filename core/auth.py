@@ -12,10 +12,15 @@ MAX_ATTEMPTS = 5
 LOCKOUT_SECONDS = 300
 
 
+def password_on() -> bool:
+    """False when Secrets switch the password off (`[app] password_required = false`)."""
+    return str(st.secrets.get("app", {}).get("password_required", True)).strip().lower() not in ("false", "0", "no")
+
+
 def require_password() -> None:
     if st.session_state.get("authed"):
         return
-    if str(st.secrets.get("app", {}).get("password_required", True)).strip().lower() in ("false", "0", "no"):
+    if not password_on():
         st.session_state["authed"] = True       # a private app: Streamlit's sign-in is the gate
         return
 
