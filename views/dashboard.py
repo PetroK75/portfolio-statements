@@ -589,6 +589,57 @@ def period_breakdown(parts_of=("net_worth", "liquid")):
                    "a gain) + gain. The return is the gain on what was invested over the period.")
 
 
+def _by_account(start_d) -> pd.DataFrame:
+    """Start, money in / out, gain and end since start_d, per statement account and per Other-holdings account."""
+    from core.period_return import PeriodReturn, illiquid_value, lines_at, liquid_return, memoized, with_illiquid
+    (price_series, fx), today = memoized(_price_series, _fx), dt.date.today()
+    rows = []
+    for a in sorted(df["account"].astype(str).unique()) if not df.empty else []:
+        ln = df[df["account"].astype(str) == a]
+        r = liquid_return(ln, _tx_all, start_d, today, price_series, fx, as_of=_as_of, history_from=_hist_from)
+        s = float(lines_at(ln, _tx_all, start_d, today, price_series, fx, _as_of)["market_value"].fillna(0).sum())
+        e = float(ln["market_value"].fillna(0).sum())
+        rows.append(dict(account=a, kind="statements", start=s, flows=e - s - r.gain, gain=r.gain, end=e, ret=r.pct))
+    if not il_all.empty:
+        for a, il in il_all.groupby(il_all["account"].astype(str)):
+            r = with_illiquid(PeriodReturn(start=start_d), il, fx, _ill_hist, _ill_flows)
+            s = e = 0.0
+            for x in il.to_dict("records"):
+                f0, f1 = fx(x["currency"], start_d), fx(x["currency"], today)
+                if pd.notna(f0) and pd.notna(f1):
+                    s += illiquid_value(x.get("item_id"), float(x["net_local"] or 0), _ill_hist, _ill_flows, start_d) * f0
+                    e += illiquid_value(x.get("item_id"), float(x["net_local"] or 0), _ill_hist, _ill_flows, today) * f1
+            rows.append(dict(account=a, kind="other holdings", start=s, flows=e - s - r.gain, gain=r.gain, end=e,
+                             ret=r.pct))
+    return pd.DataFrame(rows)
+
+
+def period_by_account():
+    """The year-to-date (or last-12-months) breakdown per account, to compare with your own records."""
+    with st.expander("By account"):
+        pick = st.radio("Period", ["Year to date", "Last 12 months"], horizontal=True, key="by_acct_period",
+                        label_visibility="collapsed")
+        start_d = _starts["ytd" if pick == "Year to date" else "ltm"]
+        try:
+            t = _by_account(start_d)
+        except Exception as e:                   # a breakdown must never stop the page
+            st.caption(f"Couldn't work out the accounts: {e}")
+            return
+        if t.empty:
+            return
+        t = t.sort_values(["kind", "gain"], ascending=[False, False])
+        tot = dict(account="Total", kind="", start=t["start"].sum(), flows=t["flows"].sum(), gain=t["gain"].sum(),
+                   end=t["end"].sum(), ret=None)
+        t = pd.concat([t, pd.DataFrame([tot])], ignore_index=True)
+        st.dataframe(pd.DataFrame({
+            "account": t["account"], "": t["kind"], "start": t["start"].map(money),
+            "money in / out": t["flows"].map(money), "gain": t["gain"].map(money), "end": t["end"].map(money),
+            "return": t["ret"].map(lambda x: pct(x) if x is not None and pd.notna(x) else "—")}),
+            hide_index=True, width="stretch")
+        st.caption(f"Since {start_d:%d %b %Y}. Statement accounts: cash and holdings rebuilt from the "
+                   "transactions; Other holdings: from their valuation history and payments in or out.")
+
+
 def period_metrics(cols, which: int, prefix: str = ""):
     """which: 0 liquid, 1 net worth."""
     for col, (name, label) in zip(cols, [("ytd", "Year to date"), ("ltm", "Last 12 months")]):
@@ -1110,9 +1161,9 @@ with tabs[6]:
     hist = db.list_imports(eng)
     last_stmt = (pd.to_datetime(hist["period_end"]).groupby(hist["account_name"]).max().dt.date.to_dict()
                  if not hist.empty else {})
-    _tx_all = db.all_transactions(eng)
-    last_tx = (pd.to_datetime(_tx_all["trade_date"]).groupby(_tx_all["account_name"]).max().dt.date.to_dict()
-               if not _tx_all.empty else {})
+    _tx_dates = _tx_all[["trade_date", "account_name"]] if not _tx_all.empty else _tx_all
+    last_tx = (pd.to_datetime(_tx_dates["trade_date"]).groupby(_tx_dates["account_name"]).max().dt.date.to_dict()
+               if not _tx_dates.empty else {})
     if not vc.empty:
         for a_, g in vc[vc["bank"] == "Other"].groupby("account"):
             d_ = pd.to_datetime(g["as_of"], errors="coerce").max()
@@ -1169,6 +1220,7 @@ with nw_tab:
         with c[4]:
             period_note()
         period_breakdown(("net_worth", "liquid"))
+        period_by_account()
     if not df.empty:
         monthly_section("net_worth")
 
