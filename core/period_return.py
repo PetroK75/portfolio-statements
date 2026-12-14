@@ -95,6 +95,18 @@ def _is_income(r) -> bool:
     return r.get("tx_type") in INCOME or str(r.get("category") or "").strip().lower() == "income"
 
 
+REWARD_MAX = 1000.0   # a crypto deposit worth less than this (reporting currency) is taken to be a staking reward
+
+
+def _is_reward(r, value: float) -> bool:
+    """A staking reward: crypto paid into the account with no money, small (the statements show each one as
+    'Crypto Deposit: 0.0123 ETH'). Like income for tax, it's part of the return, not money put in. Larger
+    crypto deposits (coins moved in from elsewhere) stay money put in."""
+    return (r.get("tx_type") == "transfer_in" and not _num(r.get("amount"))
+            and str(r.get("description") or "").lower().startswith("crypto deposit")
+            and 0 < value < REWARD_MAX)
+
+
 def _window(tx: pd.DataFrame, accounts: set, after, until: dict, today) -> pd.DataFrame:
     """Transactions of these accounts after `after` and up to each account's cut-off."""
     if tx is None or tx.empty:
@@ -271,6 +283,8 @@ def liquid_return(lines: pd.DataFrame, tx: pd.DataFrame, start: dt.date, today: 
                 else:                                          # shares in or out with no money: at market value
                     p, fq = price_at(d), fx_on(ccy, d)
                     f = q_today * p * fq if pd.notna(p) and pd.notna(fq) else 0.0
+                    if _is_reward(r, f):                       # staking reward: part of the return, not money in
+                        continue
                 flows += f
                 wflows += f * weight(d)
             elif r["tx_type"] in INCOME and amt and pd.notna(fx) and (acct, r["currency"]) not in cash_keys:

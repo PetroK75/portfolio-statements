@@ -265,6 +265,16 @@ def parse(raw: bytes, file_name: str = "") -> ParsedStatement:
             txs.append(Transaction(d, SIMPLE[t], ccy, net or 0.0, instrument_key=key if SIMPLE[t] == "dividend" else None,
                                    symbol=name or sym or None, description=f"{t}" + (f": {name}" if name else ""),
                                    external_id=ext))
+        elif t in ("Withdrawal", "Deposit") and key and q and net is None:
+            # a holding moved out of (or into) the account with no money, e.g. crypto sent to your other
+            # Swissquote account: 'Withdrawal BTC 1' with the ISIN and a quantity, net amount '-'
+            dq = -abs(q) if t == "Withdrawal" else abs(q)
+            qty[key] += dq
+            if dq > 0:
+                no_cost.add(key)
+            txs.append(Transaction(d, "transfer_out" if dq < 0 else "transfer_in", ccy, 0.0, instrument_key=key,
+                                   symbol=name or sym, description=f"{t}: {abs(q):g} {sym}", quantity=dq,
+                                   price=price, external_id=ext))
         elif t in CASH_IN or t in CASH_OUT:
             amt = net or 0.0
             txs.append(Transaction(d, "deposit" if amt > 0 else "withdrawal", ccy, amt,

@@ -306,3 +306,14 @@ def test_paying_services_is_commission_and_loans_go_to_loans(tmp_path):
     sync_private_funds(eng)
     m = db.read_table(eng, db.manual_items).set_index("label")
     assert m.loc["EXAMPLE CO LOAN", "holder"] == "Loans"
+
+
+def test_crypto_moved_out_with_no_money_is_a_transfer_out():
+    raw = (RAW.decode("utf-8").rstrip("\n") + "\n"
+           "21-06-2024 10:00:00;9990001;Crypto Deposit;BTC;\"BTC\";EX0X00XBT000;2.0;0;0.00;0.00;-;;USD\n"
+           "21-06-2024 11:00:00;9990002;Withdrawal;BTC;\"BTC\";EX0X00XBT000;0.5;0;0.00;0.00;-;;USD\n").encode()
+    st = swissquote.parse(raw)
+    out = [t for t in st.transactions if t.instrument_key == "EX0X00XBT000" and t.tx_type == "transfer_out"]
+    assert len(out) == 1 and out[0].quantity == -0.5 and out[0].amount == 0
+    assert not [t for t in st.transactions if t.tx_type == "withdrawal" and t.description.startswith("Withdrawal: ")]
+    assert {p.instrument_key: p.quantity for p in st.positions}["EX0X00XBT000"] == pytest.approx(1.5)

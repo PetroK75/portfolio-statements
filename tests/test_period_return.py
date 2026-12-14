@@ -186,3 +186,17 @@ def test_a_purchase_from_cash_is_not_money_put_in():
     assert r.start_value == pytest.approx(500 + 1000)    # 50 shares at 10 and the 1000 cash before the purchase
     assert r.flows == pytest.approx(0)
     assert r.gain == pytest.approx(1200 + 450 - 1500)
+
+
+def test_staking_rewards_are_gain_but_a_large_crypto_deposit_is_money_in():
+    def run(q, desc):
+        t = txs(["A", "XX:AAA", "transfer_in", "2026-07-02", q, 0.0, "EUR"])
+        t["description"] = desc
+        return liquid_return(lines(["A", "XX:AAA", "Stock", 100 + q, 100 + q, "EUR", (100 + q) * 12.0]),
+                             t, START, TODAY, ps, flat_fx)
+    small = run(2, "Crypto Deposit: 2 AAA")          # 2 x 11 = 22: a reward, so it's gain
+    assert small.flows == pytest.approx(0) and small.gain == pytest.approx(200 + 24)
+    big = run(100, "Crypto Deposit: 100 AAA")        # 1,100: coins moved in, money put in at market value
+    assert big.flows == pytest.approx(1100)
+    other = run(2, "Securities transfer - In: 2 AAA")  # not a crypto deposit: money put in
+    assert other.flows == pytest.approx(22)
