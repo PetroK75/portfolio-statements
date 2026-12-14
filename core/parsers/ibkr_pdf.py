@@ -142,7 +142,24 @@ TRADE_ROW = re.compile(rf"^(?P<sym>.+?) (?P<qty>{NUM}) (?P<tp>{NUM}) (?P<cpr>{NU
                        rf"(?P<basis>{NUM}) (?P<rpl>{NUM})(?: (?P<rplp>{NUM}))? (?P<mtm>{NUM})(?: (?P<code>[A-Za-z;]+))?$")
 FX_TRADE_ROW = re.compile(rf"^(?P<sym>[A-Z]{{3}}\.[A-Z]{{3}}) (?P<qty>{NUM}) (?P<tp>{NUM}) (?P<cpr>{NUM})? ?"
                           rf"(?P<proc>{NUM}) (?P<comm>{NUM})(?: (?P<mtm>{NUM}))?(?: (?P<code>[A-Za-z;]+))?$")
+# Forex trades laid out without a C. Price column ("Quantity T. Price Proceeds Comm in GBP MTM in GBP")
+FX_TRADE_ROW_NOCP = re.compile(rf"^(?P<sym>[A-Z]{{3}}\.[A-Z]{{3}}) (?P<qty>{NUM}) (?P<tp>{NUM}) "
+                               rf"(?P<proc>{NUM}) (?P<comm>{NUM})(?: (?P<mtm>{NUM}))?(?: (?P<code>[A-Za-z;]+))?$")
 DATED_AMOUNT = re.compile(rf"^(?P<date>{DATE})(?: (?P<desc>.*?))? (?P<amt>{NUM})$")
+
+
+def fx_legs(d: date, sym: str, qty: float, price: Optional[float], proceeds: float, comm: float,
+            base: str) -> List[Transaction]:
+    """A currency conversion as the cash moves it: the bought/sold currency (sym's first half, `qty`),
+    the other side (proceeds, in the second half's currency) and the commission (account base currency).
+    Ids come from date, pair, quantity and rate only, so a repaired row and a re-read one match."""
+    ext = f"{d}:{sym}:{float(qty)}:{price}"
+    out = [Transaction(d, "fx", sym[4:7], proceeds, description=f"FX {sym}", quantity=qty, price=price,
+                       external_id=ext),
+           Transaction(d, "fx", sym[:3], qty, description=f"FX {sym}", external_id=f"{ext}:base")]
+    if comm:
+        out.append(Transaction(d, "fee", base, comm, description=f"FX commission {sym}", external_id=f"{ext}:comm"))
+    return out
 
 
 def parse(raw: bytes, file_name: str = "") -> ParsedStatement:
@@ -169,6 +186,7 @@ def parse_lines(lines: List[str], file_name: str = "") -> ParsedStatement:
     pending_date: Optional[str] = None
     desc_buf: List[str] = []
     fii_sym: Optional[str] = None
+    has_cp = True                       # the Trades header in force has a C. Price column
 
     for raw_line in lines:
         line = raw_line.strip()
@@ -258,9 +276,13 @@ def parse_lines(lines: List[str], file_name: str = "") -> ParsedStatement:
             if re.fullmatch(rf"{DATE},", line):
                 pending_date = line[:-1]
                 continue
+            if line.startswith("Symbol Date/Time"):
+                has_cp = "C. Price" in line
+                continue
             if re.fullmatch(r"\d{2}:\d{2}:\d{2}", line) or line.startswith("Total") or line in ("%", "Realized P/L"):
                 continue
-            m = (FX_TRADE_ROW.match(line) if asset == "Forex" else None) or TRADE_ROW.match(line)
+            fx_row = FX_TRADE_ROW if has_cp else FX_TRADE_ROW_NOCP
+            m = (fx_row.match(line) if asset == "Forex" else None) or TRADE_ROW.match(line)
             if m and pending_date and ccy:
                 trades.append({**m.groupdict(), "date": pending_date, "ccy": ccy, "asset": asset or ""})
                 pending_date = None
@@ -333,10 +355,7 @@ def parse_lines(lines: List[str], file_name: str = "") -> ParsedStatement:
         qty, proc, comm = _num(t["qty"]) or 0.0, _num(t["proc"]) or 0.0, _num(t["comm"]) or 0.0
         sym = t["sym"].strip()
         if t["asset"] == "Forex":
-            txs.append(Transaction(d, "fx", t["ccy"], proc, description=f"FX {sym}", quantity=qty,
-                                   price=_num(t.get("tp")), fees=comm,
-                                   external_id=f"{d}:{sym}:{qty}:{t.get('tp')}:{proc}:{comm}",   # content, not position
-                                   legacy_external_id=f"{d}:{sym}:{qty}:{n}"))
+            txs.extend(fx_legs(d, sym, qty, _num(t.get("tp")), proc, comm, base))
             continue
         txs.append(Transaction(d, "buy" if qty > 0 else "sell", t["ccy"], proc + comm, instrument_key=key_for(sym),
                                symbol=name_of.get(sym, sym), description=f"{'Buy' if qty > 0 else 'Sell'} {abs(qty):g} {sym}",

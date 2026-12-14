@@ -516,10 +516,69 @@ def fix_holding_withdrawals(engine: Engine) -> int:
     return n
 
 
+def fix_ibkr_fx(engine: Engine) -> int:
+    """IBKR currency conversions read from PDFs before the fix kept one side only (and, where the
+    Forex table has no C. Price column, the commission as that side's amount). Rebuild each from its
+    stored quantity and rate: the other side's amount (−quantity × rate), the bought/sold currency's
+    side and the commission, with the ids today's reader gives, so a later re-read matches them.
+    Runs once per row: a row whose bought/sold side is already there is left alone. Returns rows changed."""
+    from core.models import Transaction
+    from core.parsers.ibkr_pdf import fx_legs
+    with engine.begin() as conn:
+        rows = conn.execute(
+            select(transactions.c.id, transactions.c.account_id, transactions.c.import_id, transactions.c.trade_date,
+                   transactions.c.currency, transactions.c.quantity, transactions.c.price, transactions.c.amount,
+                   transactions.c.fees, transactions.c.description, transactions.c.fingerprint,
+                   accounts.c.account_ref, accounts.c.base_currency)
+            .select_from(transactions.join(accounts, accounts.c.id == transactions.c.account_id)
+                         .join(imports, imports.c.id == transactions.c.import_id))
+            .where(and_(accounts.c.bank == "IBKR", transactions.c.tx_type == "fx",
+                        imports.c.parser == "ibkr_activity_pdf"))
+            .order_by(transactions.c.id)).fetchall()
+        if not rows:
+            return 0
+        have = {}
+        for r in conn.execute(select(transactions.c.account_id, transactions.c.fingerprint)
+                              .where(transactions.c.account_id.in_({r.account_id for r in rows}))):
+            have.setdefault(r.account_id, set()).add(r.fingerprint)
+        seen, changed = {}, 0
+        for r in rows:
+            sym = (r.description or "")[3:] if (r.description or "").startswith("FX ") else ""
+            if len(sym) != 7 or sym[3] != "." or r.currency != sym[4:7] or r.quantity is None or r.price is None:
+                continue                                    # not an old one-sided row (or a side already split off)
+            qty, price, old = float(r.quantity), float(r.price), float(r.amount or 0)
+            proceeds = round(-qty * price, 2)
+            comm = old if abs(old - proceeds) > 0.05 else float(r.fees or 0)
+            legs = fx_legs(r.trade_date, sym, qty, price, proceeds, comm, r.base_currency or "GBP")
+            fps = []
+            for t in legs:                                  # same occurrence count as statement_fingerprints
+                base_fp = t.fingerprint(r.account_ref)
+                n = seen.get((r.import_id, base_fp), 0)
+                seen[(r.import_id, base_fp)] = n + 1
+                fps.append(base_fp if n == 0 else hashlib.sha256(f"{base_fp}#{n}".encode()).hexdigest()[:32])
+            mine = have.setdefault(r.account_id, set())
+            if fps[1] in mine:
+                continue                                    # already repaired
+            conn.execute(update(transactions).where(transactions.c.id == r.id)
+                         .values(amount=proceeds, fees=None, fingerprint=fps[0]))
+            conn.execute(update(tx_labels).where(and_(tx_labels.c.account_id == r.account_id,
+                                                      tx_labels.c.fingerprint == r.fingerprint))
+                         .values(fingerprint=fps[0]))
+            mine.discard(r.fingerprint)
+            mine.add(fps[0])
+            for t, fp in zip(legs[1:], fps[1:]):
+                conn.execute(insert(transactions).values(
+                    account_id=r.account_id, import_id=r.import_id, fingerprint=fp, trade_date=r.trade_date,
+                    tx_type=t.tx_type, description=t.description, currency=t.currency, amount=t.amount))
+                mine.add(fp)
+            changed += 1
+        return changed
+
+
 def _repairs(engine: Engine) -> dict:
     """Run every repair; {repair: rows changed, or the error}."""
     out = {}
-    for fix in (fix_saxo_option_keys, fix_holding_withdrawals):
+    for fix in (fix_saxo_option_keys, fix_holding_withdrawals, fix_ibkr_fx):
         try:
             out[fix.__name__] = fix(engine)
         except Exception as e:  # noqa: BLE001 - a repair never stops the app

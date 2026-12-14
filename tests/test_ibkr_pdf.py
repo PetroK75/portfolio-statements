@@ -121,3 +121,47 @@ def test_trade_ids_come_from_content_not_position(st):
         assert t.legacy_external_id and t.external_id != t.legacy_external_id
         assert t.external_id.startswith(f"{t.trade_date}:") and str(t.price) in t.external_id
     assert len({t.external_id for t in buys}) == len(buys)
+
+
+FX_LINES = """Activity Statement
+May 1, 2025 - May 31, 2025
+Account Information
+Account U0000000
+Base Currency GBP
+Trades
+Symbol Date/Time Quantity T. Price Proceeds Comm in GBP MTM in GBP Code
+Forex
+GBP
+2025-05-26,
+EUR.GBP -1,000 0.85 850.00 -1.50 -2.00
+06:59:48
+Total EUR.GBP -1,000 850.00 -1.50 -2.00""".splitlines()
+
+
+def test_a_currency_trade_without_a_c_price_column_moves_both_currencies_and_books_the_commission():
+    fx = ip.parse_lines(FX_LINES)
+    legs = sorted((t.tx_type, t.currency, t.amount) for t in fx.transactions)
+    assert legs == [("fee", "GBP", -1.5), ("fx", "EUR", -1000.0), ("fx", "GBP", 850.0)]
+
+
+def test_old_one_sided_currency_trades_are_repaired_once_and_match_a_reread():
+    import datetime as dt
+    from sqlalchemy import create_engine, insert
+    from core import db
+    eng = create_engine("sqlite://")
+    db.init_schema(eng)
+    with eng.begin() as conn:
+        conn.execute(insert(db.accounts).values(id=1, bank="IBKR", account_ref="U0000000", base_currency="GBP"))
+        conn.execute(insert(db.imports).values(id=1, account_id=1, period_end=dt.date(2025, 5, 31),
+                                               file_sha256="x", parser="ibkr_activity_pdf"))
+        # as the old reader saved it: the commission taken for the proceeds, the euro side missing
+        conn.execute(insert(db.transactions).values(
+            account_id=1, import_id=1, fingerprint="old", trade_date=dt.date(2025, 5, 26), tx_type="fx",
+            description="FX EUR.GBP", currency="GBP", quantity=-1000.0, price=0.85, amount=-1.5, fees=-2.0))
+    assert db.fix_ibkr_fx(eng) == 1
+    assert db.fix_ibkr_fx(eng) == 0
+    t = db.read_table(eng, db.transactions)
+    assert sorted(zip(t["tx_type"], t["currency"], t["amount"])) == [
+        ("fee", "GBP", -1.5), ("fx", "EUR", -1000.0), ("fx", "GBP", 850.0)]
+    st = ip.parse_lines(FX_LINES)
+    assert set(t["fingerprint"]) == {fp for _, fp in db.statement_fingerprints(st)}
