@@ -575,10 +575,15 @@ def fix_ibkr_fx(engine: Engine) -> int:
         return changed
 
 
+def fix_split_prices(engine: Engine) -> int:
+    from core.price_store import fix_double_split_adjustments
+    return fix_double_split_adjustments(engine)
+
+
 def _repairs(engine: Engine) -> dict:
     """Run every repair; {repair: rows changed, or the error}."""
     out = {}
-    for fix in (fix_saxo_option_keys, fix_holding_withdrawals, fix_ibkr_fx):
+    for fix in (fix_saxo_option_keys, fix_holding_withdrawals, fix_ibkr_fx, fix_split_prices):
         try:
             out[fix.__name__] = fix(engine)
         except Exception as e:  # noqa: BLE001 - a repair never stops the app

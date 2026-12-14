@@ -50,6 +50,7 @@ def test_a_new_split_adjusts_the_stored_history():
 
     def with_split(tickers, start):
         out = make_download([])(tickers, start)
+        out.loc[out.index < pd.Timestamp(split_day)] /= 2.0        # Yahoo's closes are adjusted for the split
         out.attrs["splits"] = {"AAA": {split_day: 2.0}}
         return out
     got = stored_closes(eng, ("AAA",), "2024-01-01", with_split, today=TODAY)

@@ -365,19 +365,30 @@ def price_points(engine) -> Dict[str, pd.Series]:
     t = db.snapshot_positions
     with engine.connect() as conn:
         rows = conn.execute(select(t.c.instrument_key, t.c.day, t.c.price, t.c.currency, t.c.quantity,
-                                   t.c.market_value)
+                                   t.c.market_value, t.c.account)
                             .where(t.c.kind.in_(PRICED), t.c.price.isnot(None))).all()
+    return _points(rows)
+
+
+VALUE_IN_EUR = ("SQ", "Saxo")    # these reports give every line's value in euros, whatever the price currency
+
+
+def _points(rows) -> tuple:
     pts: Dict[str, dict] = {}
     ccy: Dict[str, str] = {}
-    for k, d, p, c, q, v in rows:
+    for k, d, p, c, q, v, acct in rows:
         p = float(p)
+        if q and v and str(acct or "").split(" ")[0] in VALUE_IN_EUR:
+            pts.setdefault(k, {})[pd.Timestamp(d)] = float(v) / float(q)   # per unit, in euros: no guessing
+            ccy[k] = "EUR"
+            continue
         if q and v and abs(float(v)) > 0:
             r = abs(p * float(q) / float(v))      # ~1 (or an exchange rate): the price is per unit; ~100: in pence
             if r > 20:
                 p /= 100.0
         pts.setdefault(k, {})[pd.Timestamp(d)] = p
-        if c:
-            ccy.setdefault(k, c)
+        if c and k not in ccy:
+            ccy[k] = c
     return {k: pd.Series(v, name=k).sort_index() for k, v in pts.items()}, ccy
 
 
@@ -402,8 +413,12 @@ def merge_points(series: Optional[pd.Series], ccy: Optional[str], points: pd.Ser
         if not ref:          # nothing to check it against (e.g. a split that changed the unit): keep the market's
             continue
         r = p / ref
-        if 50 < r < 200:
+        if (points_ccy or "").upper() == "EUR":
+            pass                                  # a value per unit in euros (SQ, Saxo): never in pence or %
+        elif 50 < r < 200:
             p, r = p / 100.0, r / 100.0
+        elif 0.005 < r < 0.02:                   # value per 1 of nominal against a price quoted in %
+            p, r = p * 100.0, r * 100.0
         if not 0.5 < r < 2.0:
             continue
         s.loc[d] = p

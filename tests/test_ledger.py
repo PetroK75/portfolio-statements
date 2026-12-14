@@ -103,3 +103,51 @@ def test_snapshot_table_saves_rows_with_empty_cells_as_nan():
     assert snapshots.save_table(eng, df, "t") == 1
     t = snapshots.table(eng)
     assert t["quantity"].isna().all() and t["market_value"].iloc[0] == 10.0
+
+
+def test_euro_reports_give_the_price_per_unit_from_the_value_whatever_the_price_currency():
+    import datetime as dt
+    from core import snapshots
+    rows = [("US0000000001", dt.date(2025, 11, 30), 116.89, None, 500.0, 50382.28, "SQ 0000001"),   # $ price, € value
+            ("IE0000000001", dt.date(2025, 11, 30), 92.92, None, 1000.0, 92920.0, "Saxo 0000001"),
+            ("IE0000000002", dt.date(2025, 11, 30), 9.146, "GBP", 25000.0, 228650.0, "IBKR U0000001")]
+    pts, ccy = snapshots._points(rows)
+    assert abs(pts["US0000000001"].iloc[0] - 100.76456) < 1e-4 and ccy["US0000000001"] == "EUR"
+    assert pts["IE0000000001"].iloc[0] == 92.92 and ccy["IE0000000001"] == "EUR"
+    assert pts["IE0000000002"].iloc[0] == 9.146 and ccy["IE0000000002"] == "GBP"     # other banks: as before
+
+
+def test_prices_divided_twice_for_a_split_are_repaired_once_and_a_new_split_is_not_divided_twice():
+    import datetime as dt
+    import pandas as pd
+    from sqlalchemy import insert, select
+    from core import price_store
+    eng = create_engine("sqlite://")
+    db.init_schema(eng)
+    with eng.begin() as conn:
+        # saved after a 10:1 split (already adjusted, ~110), then divided by 10 again: ~11 before the split
+        conn.execute(insert(db.price_history), [dict(symbol="XX", day=dt.date(2025, 11, 13), close=11.0),
+                                                dict(symbol="XX", day=dt.date(2025, 11, 14), close=11.1),
+                                                dict(symbol="XX", day=dt.date(2025, 11, 17), close=110.0)])
+        conn.execute(insert(db.price_splits).values(symbol="XX", day=dt.date(2025, 11, 17), ratio=10.0))
+    assert db.fix_split_prices(eng) == 1
+    assert db.fix_split_prices(eng) == 0
+    with eng.connect() as conn:
+        assert [round(r.close, 1) for r in conn.execute(select(db.price_history.c.close)
+                                                         .order_by(db.price_history.c.day))] == [110.0, 111.0, 110.0]
+    # a split seen for the first time on history that is already adjusted: recorded, not divided
+    with eng.begin() as conn:
+        conn.execute(insert(db.price_history), [dict(symbol="YY", day=dt.date(2025, 6, 2), close=50.0),
+                                                dict(symbol="YY", day=dt.date(2025, 6, 3), close=51.0)])
+    fresh = pd.DataFrame({"YY": [50.0]}, index=pd.to_datetime(["2025-06-02"]))
+    price_store._apply_splits(eng, pd.DataFrame(), {"YY": {dt.date(2025, 6, 3): 2.0}}, fresh)
+    with eng.connect() as conn:
+        assert conn.execute(select(db.price_history.c.close).where(db.price_history.c.symbol == "YY")
+                            .order_by(db.price_history.c.day)).scalars().all() == [50.0, 51.0]
+    # …and on history still in pre-split terms: divided
+    with eng.begin() as conn:
+        conn.execute(insert(db.price_history), [dict(symbol="ZZ", day=dt.date(2025, 6, 2), close=100.0)])
+    fresh = pd.DataFrame({"ZZ": [50.0]}, index=pd.to_datetime(["2025-06-02"]))
+    price_store._apply_splits(eng, pd.DataFrame(), {"ZZ": {dt.date(2025, 6, 3): 2.0}}, fresh)
+    with eng.connect() as conn:
+        assert conn.execute(select(db.price_history.c.close).where(db.price_history.c.symbol == "ZZ")).scalar() == 50.0
