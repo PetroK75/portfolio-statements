@@ -222,3 +222,23 @@ def test_a_currency_emptied_by_the_last_statement_still_counts_in_the_past():
     assert then["market_value"].sum() == 1030.0           # the euros held then are there
     r = liquid_return(lines, tx, dt.date(2024, 12, 31), today, ps, fx)
     assert round(r.gain, 2) == 20.0                         # the interest is the gain; deposits are not
+
+
+def test_spin_off_and_stock_dividend_shares_are_gain_and_counted_in_their_own_units():
+    import datetime as dt
+    import pandas as pd
+    from core.period_return import liquid_return, lines_at
+    today = dt.date(2025, 12, 31)
+    lines = pd.DataFrame([dict(account="A", instrument_key="B1", asset_class="Equity", units=110.0, quantity=110.0,
+                               quote_ccy="USD", market_value=1100.0)])
+    tx = pd.DataFrame([
+        dict(account_name="A", instrument_key="B1", tx_type="corporate_action", trade_date=dt.date(2025, 2, 1),
+             quantity=100.0, amount=0.0, currency="USD", description="Spin off: 100 B1"),
+        dict(account_name="A", instrument_key="B1", tx_type="corporate_action", trade_date=dt.date(2025, 6, 1),
+             quantity=10.0, amount=0.0, currency="USD", description="Stock dividend: 10 B1")])
+    ps = lambda k: (pd.Series([10.0], index=pd.to_datetime(["2024-12-31"])), "USD")  # noqa: E731
+    fx = lambda c, d: 1.0  # noqa: E731
+    mid = lines_at(lines, tx, dt.date(2025, 3, 31), today, ps, fx)
+    assert mid["units"].sum() == 100.0                     # before the stock dividend: 100, not 110
+    r = liquid_return(lines, tx, dt.date(2024, 12, 31), today, ps, fx)
+    assert r.flows == 0.0 and r.gain == 1100.0             # nil cost: all of it is gain

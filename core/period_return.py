@@ -147,6 +147,15 @@ def _mult(now: list, mult: float, key) -> float:
     return 100.0 if not now and isinstance(key, str) and option_parts(key) else mult
 
 
+NIL_COST = ("spin off", "spin-off", "stock dividend")   # new shares for nothing: a gain, and prices aren't adjusted
+
+
+def _nil_cost(r) -> bool:
+    """A spin-off or stock dividend, or the reversal of one (a corporate action the bank took back)."""
+    kind = str(r.get("description") or "").split(":")[0].strip().lower()
+    return kind in NIL_COST or kind.startswith("reversal")
+
+
 def _in_todays_terms(moved: list, units_now: float, mult: float) -> list:
     """Each share movement with its quantity in today's units, newest first, and whether it was a split.
     A corporate action with no money on the same holding that leaves shares both before and after it is a
@@ -155,7 +164,7 @@ def _in_todays_terms(moved: list, units_now: float, mult: float) -> list:
     out, units, factor = [], units_now, 1.0          # factor: today's units per unit at that time
     for r in sorted(moved, key=lambda r: r["trade_date"], reverse=True):
         q = _num(r["quantity"]) * mult
-        if r["tx_type"] == "corporate_action" and not _num(r["amount"]) and q:
+        if r["tx_type"] == "corporate_action" and not _num(r["amount"]) and q and not _nil_cost(r):
             after = units / factor
             before = after - q
             if after > 1e-9 and before > 1e-9:
@@ -304,6 +313,8 @@ def liquid_return(lines: pd.DataFrame, tx: pd.DataFrame, start: dt.date, today: 
                     continue
                 if amt:
                     f = -amt * fx                              # a purchase (negative amount) is money put in
+                elif r["tx_type"] == "corporate_action":       # spin-off, stock dividend, exchange: no money
+                    continue                                   # changes hands, so it's part of the return
                 else:                                          # shares in or out with no money: at market value
                     p, fq = price_at(d), fx_on(ccy, d)
                     f = q_today * p * fq if pd.notna(p) and pd.notna(fq) else 0.0
