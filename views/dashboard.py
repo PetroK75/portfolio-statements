@@ -350,9 +350,25 @@ if t2.button("👁  ∗∗∗  Show amounts" if not SHOW else "🙈 Hide amounts
     st.session_state.show_amounts = not SHOW
     st.rerun()
 
-nw_tab, mv_tab, *tabs = st.tabs(["Net worth", "Movers", "Liquid holdings", "Positions", "Valuation",
-                                 "Earnings & Analysts", "Options", "Illiquid holdings", "Holdings"])
+# Only the section you open is built (building all of them on every click took most of the page's time).
+_SECTIONS = ["Net worth", "Movers", "Liquid holdings", "Positions", "Valuation", "Earnings & Analysts", "Options",
+             "Illiquid holdings", "Holdings"]
+_tab = st.segmented_control("Section", _SECTIONS, default="Net worth", key="dash_section",
+                            label_visibility="collapsed")
+if _tab is None:                     # clicking the open section again un-selects it: keep showing it
+    _tab = st.session_state.get("_dash_last", "Net worth")
+st.session_state["_dash_last"] = _tab
+
+# today / month to date on the liquid holdings: shown on Net worth and on Liquid holdings
 liquid_day_pct = liquid_mtd_pct = liquid_day_fx_pct = liquid_mtd_fx_pct = None
+if not df.empty:
+    _d_day, _d_fx, _d_base = df["day_change"].sum(), df["day_fx"].sum(), df["value_prev"].sum()
+    _m0 = df.dropna(subset=["value_m0"])
+    _d_mtd, _d_mfx, _d_mbase = _m0["mtd_change"].sum(), _m0["mtd_fx"].sum(), _m0["value_m0"].sum()
+    liquid_day_pct = _d_day / _d_base if _d_base else None
+    liquid_mtd_pct = _d_mtd / _d_mbase if _d_mbase else None
+    liquid_day_fx_pct = _d_fx / _d_base if _d_base else None
+    liquid_mtd_fx_pct = _d_mfx / _d_mbase if _d_mbase else None
 
 # ======================= MOVERS =======================
 def _movers_frame(d: pd.DataFrame) -> pd.DataFrame:
@@ -391,7 +407,7 @@ def _movers_table(g: pd.DataFrame, amt: str, pc: str, up: bool, by_pct: bool, fx
     st.dataframe(view, width="stretch", hide_index=True, column_config=cfg, height=35 * len(view) + 38)
 
 
-with mv_tab:
+if _tab == 'Movers':
     if df.empty:
         st.info("No liquid holdings in the selected accounts.")
     else:
@@ -831,7 +847,7 @@ def period_note():
 
 
 # ======================= LIQUID HOLDINGS =======================
-with tabs[0]:
+if _tab == 'Liquid holdings':
     if df.empty:
         st.info("No liquid holdings in the selected accounts.")
     else:
@@ -950,7 +966,7 @@ def _position_irr() -> pd.DataFrame:
     return out
 
 
-with tabs[1]:
+if _tab == 'Positions':
     if df.empty:
         st.info("No liquid holdings in the selected accounts.")
     else:
@@ -1011,7 +1027,7 @@ with tabs[1]:
             st.download_button("Download positions CSV", view.to_csv(index=False), "positions.csv", "text/csv")
 
 # ======================= VALUATION =======================
-with tabs[2]:
+if _tab == 'Valuation':
     if df.empty:
         st.info("No liquid holdings in the selected accounts.")
     else:
@@ -1099,7 +1115,7 @@ with tabs[2]:
                        "Yahoo ticker or the statement price.")
 
 # ======================= EARNINGS & ANALYSTS =======================
-with tabs[3]:
+if _tab == 'Earnings & Analysts':
     if df.empty:
         st.info("No liquid holdings in the selected accounts.")
     else:
@@ -1152,7 +1168,7 @@ with tabs[3]:
             st.plotly_chart(fig)
 
 # ======================= OPTIONS =======================
-with tabs[4]:
+if _tab == 'Options':
     opt = df[df["asset_class"] == "Option"].copy() if not df.empty else pd.DataFrame()
     live = opt[opt["strike"].notna()] if "strike" in opt else pd.DataFrame()
     if live.empty:
@@ -1227,7 +1243,7 @@ with tabs[4]:
                    "Prices: Yahoo mid when quoted, else Black-Scholes with the volatility implied by your statement.")
 
 # ======================= ILLIQUID HOLDINGS =======================
-with tabs[5]:
+if _tab == 'Illiquid holdings':
     il = il_all
     liquid_total = df["market_value"].sum() if not df.empty else 0.0
     if il.empty:
@@ -1296,7 +1312,7 @@ with tabs[5]:
     c_[1].page_link("views/manual.py", label="All other holdings", icon="🏠")
 
 # ======================= HOLDINGS (data) =======================
-with tabs[6]:
+if _tab == 'Holdings':
     st.markdown("Holdings come from your imported statements. Add or correct them on these pages:")
     c = st.columns(5)
     c[0].page_link("views/import_statement.py", label="Import statement", icon="📥")
@@ -1348,7 +1364,7 @@ with tabs[6]:
 
 # ======================= NET WORTH (first tab; rendered last so all parts are computed) =======================
 CLASS_ORDER = ["Cash", "Cash equivalent", "Stock", "ETF", "Fund", "Bond", "Crypto", "Option", "Other", "Loan"]
-with nw_tab:
+if _tab == 'Net worth':
     liq = df if not df.empty else pd.DataFrame(columns=["asset_class", "market_value", "quote_ccy"])
     ilq = il_all if not il_all.empty else pd.DataFrame(columns=["category", "net", "currency"])
     liquid_total = liq["market_value"].sum()
