@@ -96,3 +96,23 @@ def test_takeover_without_share_count_gets_it_from_the_own_mark():
     out = fill_takeover_units(tx, marks)
     assert out.loc[0, "quantity"] == -1000.0 and out.loc[0, "price"] == 1.8
     assert pd.isna(out.loc[1, "quantity"])                 # no mark: left as it was
+
+
+def test_marks_are_kept_in_memory_and_follow_every_save():
+    import datetime as dt
+    from sqlalchemy import create_engine, event
+    from core import db, own_marks
+    eng = create_engine("sqlite://")
+    db.init_schema(eng)
+    own_marks.save(eng, [("K1", dt.date(2025, 1, 31), 10.0, own_marks.MANUAL)])
+    assert own_marks.series(eng)["K1"].iloc[-1] == 10.0
+    reads = []
+    event.listen(eng, "before_cursor_execute", lambda *a: reads.append(a[2]))
+    assert own_marks.record(eng, {"K1": 11.0}, dt.date(2025, 1, 31)) == 0     # a manual mark that day is kept
+    assert own_marks.record(eng, {"K1": 12.0}, dt.date(2025, 2, 28)) == 1
+    assert own_marks.record(eng, {"K1": 12.0}, dt.date(2025, 2, 28)) == 0     # unchanged: nothing written
+    assert not [q for q in reads if q.lstrip().upper().startswith("SELECT")]  # no reads: all from memory
+    s = own_marks.series(eng)["K1"]
+    assert list(s.values) == [10.0, 12.0]
+    own_marks._forget(eng)
+    assert list(own_marks.series(eng)["K1"].values) == [10.0, 12.0]          # and the database agrees

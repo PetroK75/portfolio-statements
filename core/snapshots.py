@@ -85,6 +85,7 @@ def save(engine, account: str, day: dt.date, rows: List[dict], report_ccy: str, 
             conn.execute(delete(db.own_marks).where(and_(
                 db.own_marks.c.instrument_key == r["instrument_key"], db.own_marks.c.day > day,
                 db.own_marks.c.day <= month_end, db.own_marks.c.source == own_marks.MODEL)))
+    own_marks._forget(engine)                      # marks deleted above: read them again
     days = {day, month_end}
     own_marks.save(engine, [(r["instrument_key"], d, r["price"], own_marks.STATEMENT) for r in rows for d in days],
                    keep_sources=(own_marks.MANUAL,))
@@ -362,12 +363,21 @@ PRICED = ("security", "crypto", "option")
 def price_points(engine) -> Dict[str, pd.Series]:
     """{instrument_key: month-end prices from the reports (per unit, in the currency the report gives)}, plus
     {key: currency} — for the history to use instead of market data on those days."""
+    key = (engine.url.render_as_string(hide_password=True), db.data_version())
+    hit = _points_memo.get("v")
+    if hit and hit[0] == key:
+        return hit[1]
     t = db.snapshot_positions
     with engine.connect() as conn:
         rows = conn.execute(select(t.c.instrument_key, t.c.day, t.c.price, t.c.currency, t.c.quantity,
                                    t.c.market_value, t.c.account)
                             .where(t.c.kind.in_(PRICED), t.c.price.isnot(None))).all()
-    return _points(rows)
+    out = _points(rows)
+    _points_memo["v"] = (key, out)                 # saving reports writes the table: the data version moves on
+    return out
+
+
+_points_memo: dict = {}
 
 
 VALUE_IN_EUR = ("SQ", "Saxo")    # these reports give every line's value in euros, whatever the price currency

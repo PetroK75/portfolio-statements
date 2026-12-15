@@ -196,6 +196,24 @@ def _from_json(s: str) -> Dict:
     return {"info": d.get("info") or {}, "earnings_date": ed, "eps_estimate": _num(d.get("eps_estimate"))}
 
 
+# The stored company data, kept in memory between page runs (it was read and parsed on every run).
+# Writes by fundamentals_cached update this copy; it is re-read after MC_CACHE_SECONDS.
+MC_CACHE_SECONDS = 600
+_mc_mem: dict = {}
+_mc_parsed: dict = {}
+_mc_lock = __import__("threading").Lock()
+
+
+def _mc_rows(engine) -> dict:
+    key = engine.url.render_as_string(hide_password=True)
+    with _mc_lock:
+        m = _mc_mem.get(key)
+        if m is None or time.monotonic() - m["at"] > MC_CACHE_SECONDS:
+            m = {"at": time.monotonic(), "rows": {}}
+            _mc_mem[key] = m
+        return m["rows"]
+
+
 def fundamentals_cached(engine, symbols: tuple, max_age_hours: float = 24, retry_hours: float = 2,
                         batch: int = 20, force: bool = False):
     """Company data per ticker: the stored copy, refreshed from Yahoo when older than a day.
@@ -208,9 +226,16 @@ def fundamentals_cached(engine, symbols: tuple, max_age_hours: float = 24, retry
     now = dt.datetime.utcnow()
     have = {}
     if symbols:
-        with engine.connect() as conn:
-            for r in conn.execute(select(db.market_cache).where(db.market_cache.c.ticker.in_(list(symbols)))).mappings():
-                have[r["ticker"]] = dict(r)
+        mem = _mc_rows(engine)
+        missing = [s for s in symbols if s not in mem]
+        if missing:
+            with engine.connect() as conn:
+                found = {r["ticker"]: dict(r) for r in conn.execute(
+                    select(db.market_cache).where(db.market_cache.c.ticker.in_(missing))).mappings()}
+            with _mc_lock:
+                for s in missing:
+                    mem[s] = found.get(s)          # None: nothing stored for it yet
+        have = {s: dict(mem[s]) for s in symbols if mem.get(s)}
     due = []
     for s in symbols:
         r = have.get(s)
@@ -239,13 +264,21 @@ def fundamentals_cached(engine, symbols: tuple, max_age_hours: float = 24, retry
                     conn.execute(update(db.market_cache).where(db.market_cache.c.ticker == s).values(**vals))
                 else:
                     conn.execute(insert(db.market_cache).values(ticker=s, **vals))
-                    have[s] = {"ticker": s, "data": None, "fetched_at": None}
+                    have[s] = {"ticker": s, "data": None, "fetched_at": None, "tried_at": None}
                 have[s].update(vals)
+        mem = _mc_rows(engine)
+        with _mc_lock:
+            for s in fetched:
+                mem[s] = dict(have[s])
     out, times = {}, []
     for s in symbols:
         r = have.get(s)
         if r and r.get("data"):
-            out[s] = _from_json(r["data"])
+            hit = _mc_parsed.get(s)
+            if hit is None or hit[0] != r["fetched_at"]:
+                hit = (r["fetched_at"], _from_json(r["data"]))
+                _mc_parsed[s] = hit
+            out[s] = hit[1]
             times.append(r["fetched_at"])
     meta = {"oldest": min(times) if times else None, "newest": max(times) if times else None,
             "with_data": len(out), "total": len(symbols), "refused": bool(refused),

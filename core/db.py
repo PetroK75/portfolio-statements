@@ -589,6 +589,11 @@ def _repairs(engine: Engine) -> dict:
         except Exception as e:  # noqa: BLE001 - a repair never stops the app
             out[fix.__name__] = f"failed: {type(e).__name__}: {e}"
             print(f"[db] {fix.__name__} failed: {e!r}")
+    try:                                            # repairs may rename marks: read them again
+        from core import own_marks
+        own_marks._forget(engine)
+    except Exception:  # noqa: BLE001
+        pass
     return out
 
 

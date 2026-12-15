@@ -21,15 +21,59 @@ from core import db
 APP, MODEL, MANUAL, STATEMENT = "app mark", "model", "manual", "statement"
 
 
+import threading as _threading
+import time as _time
+
+# The marks are kept in memory once read: the Dashboard reads them and saves the day's marks on every run,
+# which over the network took a round trip or two each time. This copy is updated by every write below;
+# it is re-read after CACHE_SECONDS (another process may have written) and per database.
+CACHE_SECONDS = 600
+_mem: Dict[str, dict] = {}
+_lock = _threading.Lock()
+
+
+def _key(engine: Engine) -> str:
+    return engine.url.render_as_string(hide_password=True)
+
+
+def _rows(engine: Engine) -> Dict[Tuple[str, dt.date], Tuple[float, str]]:
+    """{(instrument_key, day): (price, source)}, from memory when fresh."""
+    k = _key(engine)
+    with _lock:
+        m = _mem.get(k)
+        if m and _time.monotonic() - m["at"] < CACHE_SECONDS:
+            return m["rows"]
+    with engine.connect() as conn:
+        rows = {(i, pd.Timestamp(d).date()): (float(p), s) for i, d, p, s in conn.execute(
+            select(db.own_marks.c.instrument_key, db.own_marks.c.day, db.own_marks.c.price,
+                   db.own_marks.c.source)).all()}
+    with _lock:
+        _mem[k] = {"at": _time.monotonic(), "rows": rows, "series": None}
+    return rows
+
+
+def _forget(engine: Engine) -> None:
+    with _lock:
+        _mem.pop(_key(engine), None)
+
+
 def series(engine: Engine) -> Dict[str, pd.Series]:
     """{instrument_key: prices indexed by day, oldest first}."""
-    with engine.connect() as conn:
-        rows = conn.execute(select(db.own_marks.c.instrument_key, db.own_marks.c.day, db.own_marks.c.price)
-                            .order_by(db.own_marks.c.day)).all()
+    rows = _rows(engine)
+    k = _key(engine)
+    with _lock:
+        m = _mem.get(k)
+        if m and m.get("series") is not None and m["rows"] is rows:
+            return dict(m["series"])
     out: Dict[str, list] = {}
-    for k, d, p in rows:
-        out.setdefault(k, []).append((pd.Timestamp(d), float(p)))
-    return {k: pd.Series([p for _, p in v], index=pd.DatetimeIndex([d for d, _ in v])) for k, v in out.items()}
+    for (i, d), (p, _src) in sorted(rows.items(), key=lambda x: x[0][1]):
+        out.setdefault(i, []).append((pd.Timestamp(d), p))
+    built = {i: pd.Series([p for _, p in v], index=pd.DatetimeIndex([d for d, _ in v])) for i, v in out.items()}
+    with _lock:
+        m = _mem.get(k)
+        if m and m["rows"] is rows:
+            m["series"] = built
+    return dict(built)
 
 
 def table(engine: Engine) -> pd.DataFrame:
@@ -40,25 +84,36 @@ def table(engine: Engine) -> pd.DataFrame:
 def save(engine: Engine, rows: Iterable[Tuple[str, dt.date, float, str]], keep_sources: tuple = ()) -> int:
     """Write (instrument_key, day, price, source) rows, replacing any mark on the same day — except
     one whose source is in keep_sources. Returns the number written."""
-    n = 0
-    with engine.begin() as conn:
-        have = {(k, pd.Timestamp(d).date()): (float(p), s) for k, d, p, s in conn.execute(
-            select(db.own_marks.c.instrument_key, db.own_marks.c.day, db.own_marks.c.price,
-                   db.own_marks.c.source)).all()}
-        for k, d, p, src in rows:
-            if p is None or p != p:
-                continue
-            d = pd.Timestamp(d).date()
-            old = have.get((k, d))
-            if old is not None:
-                if old[1] in keep_sources or (abs(old[0] - float(p)) < 1e-9 and old[1] == src):
-                    continue
-                conn.execute(delete(db.own_marks).where(and_(db.own_marks.c.instrument_key == k,
-                                                             db.own_marks.c.day == d)))
-            conn.execute(insert(db.own_marks).values(instrument_key=k, day=d, price=float(p), source=src))
-            have[(k, d)] = (float(p), src)
-            n += 1
-    return n
+    have = _rows(engine)
+    todo = []
+    for k, d, p, src in rows:
+        if p is None or p != p:
+            continue
+        d = pd.Timestamp(d).date()
+        old = have.get((k, d))
+        if old is not None and (old[1] in keep_sources or (abs(old[0] - float(p)) < 1e-9 and old[1] == src)):
+            continue
+        todo.append((k, d, float(p), src, old is not None))
+    if not todo:
+        return 0                                   # nothing new: no trip to the database
+    try:
+        with engine.begin() as conn:
+            for k, d, p, src, existed in todo:
+                if existed:
+                    conn.execute(delete(db.own_marks).where(and_(db.own_marks.c.instrument_key == k,
+                                                                 db.own_marks.c.day == d)))
+                conn.execute(insert(db.own_marks).values(instrument_key=k, day=d, price=p, source=src))
+    except Exception:
+        _forget(engine)                            # the copy may be out of step: read again next time
+        raise
+    with _lock:
+        m = _mem.get(_key(engine))
+        if m:
+            new_rows = dict(m["rows"])
+            for k, d, p, src, _e in todo:
+                new_rows[(k, d)] = (p, src)
+            m["rows"], m["series"] = new_rows, None
+    return len(todo)
 
 
 def record(engine: Engine, prices: Dict[str, float], day: dt.date) -> int:
@@ -73,6 +128,7 @@ def delete_marks(engine: Engine, instrument_key: str, source: Optional[str] = No
         if source:
             w = and_(w, db.own_marks.c.source == source)
         conn.execute(delete(db.own_marks).where(w))
+    _forget(engine)
 
 
 def _day(s: str) -> Optional[dt.date]:
