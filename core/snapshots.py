@@ -402,14 +402,27 @@ def merge_points(series: Optional[pd.Series], ccy: Optional[str], points: pd.Ser
         return points.sort_index(), points_ccy or ccy
     s = series.dropna().copy()
     s.index = pd.to_datetime(s.index)
+    if not s.index.is_monotonic_increasing:
+        s = s.sort_index()
+    idx = s.index
+    added: Dict[pd.Timestamp, float] = {}
+
+    def last_near(d):
+        """The latest price on or up to 10 days before d (market, or a report price put in already)."""
+        i = idx.searchsorted(d, side="right") - 1
+        best = (idx[i], float(s.iloc[i])) if i >= 0 and idx[i] >= d - pd.Timedelta(days=10) else None
+        for ad, ap in added.items():
+            if d - pd.Timedelta(days=10) <= ad <= d and (best is None or ad >= best[0]):
+                best = (ad, ap)
+        return best[1] if best else None
+
     for d, p in points.items():
         if points_ccy and ccy and points_ccy.upper() != ccy.upper():
             a, b = fx_on(points_ccy, d.date()), fx_on(ccy, d.date())
             if a != a or b != b or not b:
                 continue
             p = p * a / b
-        near = s[(s.index <= d) & (s.index >= d - pd.Timedelta(days=10))]
-        ref = float(near.iloc[-1]) if len(near) else None
+        ref = last_near(d)
         if not ref:          # nothing to check it against (e.g. a split that changed the unit): keep the market's
             continue
         r = p / ref
@@ -421,5 +434,7 @@ def merge_points(series: Optional[pd.Series], ccy: Optional[str], points: pd.Ser
             p, r = p * 100.0, r * 100.0
         if not 0.5 < r < 2.0:
             continue
-        s.loc[d] = p
-    return s.sort_index(), ccy
+        added[d] = p
+    if added:
+        s = pd.concat([s[~s.index.isin(list(added))], pd.Series(added, dtype=float)]).sort_index()
+    return s, ccy

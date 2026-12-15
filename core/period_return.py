@@ -114,8 +114,10 @@ def _window(tx: pd.DataFrame, accounts: set, after, until: dict, today) -> pd.Da
                                      "amount", "currency"])
     w = tx[tx["account_name"].astype(str).isin(accounts)]
     d = pd.to_datetime(w["trade_date"])
-    cut = w["account_name"].astype(str).map(lambda a: pd.Timestamp(min(pd.Timestamp(until.get(a) or today),
-                                                                          pd.Timestamp(today))))
+    names = w["account_name"].astype(str)
+    t_today = pd.Timestamp(today)
+    cut_of = {a: min(pd.Timestamp(until.get(a) or today), t_today) for a in names.unique()}
+    cut = pd.to_datetime(names.map(cut_of))
     w = w[(d > pd.Timestamp(after)) & (d <= cut)].copy()
     w["trade_date"] = pd.to_datetime(w["trade_date"])
     w["account_name"] = w["account_name"].astype(str)

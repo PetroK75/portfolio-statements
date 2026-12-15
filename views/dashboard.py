@@ -425,15 +425,21 @@ def _market_series(k):
     return closes[t] / d, (qc.upper() if qc else None)
 
 
+_ps_memo: dict = {}
+
+
 def _price_series(k):
     """A holding's prices for the history: market data, with the banks' own month-end prices (from the
-    month-end reports on Long-term history) on the days they were reported."""
+    month-end reports on Long-term history) on the days they were reported. Built once per page run."""
+    if k in _ps_memo:
+        return _ps_memo[k]
     s, qc = _market_series(k)
     pts = _snap_px.get(k)
-    if pts is None or pts.empty or automap.option_parts(k):
-        return s, qc
-    from core.snapshots import merge_points
-    return merge_points(s, qc, pts, _snap_ccy.get(k), _fx)
+    if pts is not None and not pts.empty and not automap.option_parts(k):
+        from core.snapshots import merge_points
+        s, qc = merge_points(s, qc, pts, _snap_ccy.get(k), _fx)
+    _ps_memo[k] = (s, qc)
+    return s, qc
 
 
 _quote_of = ({r.instrument_key: r.quote_ccy for r in df_all.itertuples() if isinstance(r.instrument_key, str)}
@@ -452,9 +458,32 @@ def _own_series(k):
     return s, (str(ccy).upper() if ccy else None)
 
 
+_fx_series: dict = {}
+_fx_memo: dict = {}
+
+
 def _fx(c, d):
-    from core.portfolio import fx_on as _fx_on
-    return _fx_on(c, rep, closes, pd.Timestamp(d))
+    """Rate from c to the reporting currency on or before d (as portfolio.fx_on), with each currency's rate
+    series prepared once per page run and each (currency, day) looked up once."""
+    key = (c, d)
+    if key in _fx_memo:
+        return _fx_memo[key]
+    if not c or str(c).upper() == rep:
+        v = 1.0
+    else:
+        from core.prices import fx_ticker
+        cu = str(c).upper()
+        if cu not in _fx_series:
+            t = fx_ticker(cu, rep)
+            _fx_series[cu] = closes[t].dropna() if t in closes.columns else None
+        s = _fx_series[cu]
+        if s is None or s.empty:
+            v = float("nan")
+        else:
+            i = s.index.searchsorted(pd.Timestamp(d), side="right") - 1
+            v = float(s.iloc[i]) if i >= 0 else float("nan")
+    _fx_memo[key] = v
+    return v
 
 
 _as_of = (pos.assign(a=pos["account_name"].fillna(pos["account_ref"]).astype(str))
@@ -462,6 +491,24 @@ _as_of = (pos.assign(a=pos["account_name"].fillna(pos["account_ref"]).astype(str
 _first = (_tx_all.assign(a=_tx_all["account_name"].astype(str)).groupby("a")["trade_date"].min()
           .map(lambda x: pd.Timestamp(x).date()).to_dict()) if not _tx_all.empty else {}
 _hist_from = {a: _first.get(a, _as_of.get(a)) for a in (set(df["account"].astype(str)) if not df.empty else set())}
+
+
+def _own_marks_sig() -> tuple:
+    """Own marks change without a data-version bump (they're written as the page runs): a fingerprint."""
+    out = []
+    for k, sm in sorted(_own_marks.items(), key=lambda x: str(x[0])):
+        if sm is not None and len(sm):
+            out.append((str(k), len(sm), str(sm.index.max()), round(float(sm.iloc[-1]), 6)))
+    return tuple(out), tuple(sorted((str(k), round(v, 6)) for k, v in _today_marks.items()))
+
+
+def _results_key() -> tuple:
+    """Everything the history and period figures depend on: saved data, prices, date, view and marks."""
+    px_sig = (closes.shape, str(closes.index.max()) if len(closes) else "",
+              round(float(closes.iloc[-1].fillna(0).sum()), 6) if len(closes) else 0.0)
+    return (db.data_version(), id(eng), rep, dt.date.today(), ENTITY_VIEW, tuple(sorted(map(str, sel_accounts))),
+            round(float(df["market_value"].fillna(0).sum()), 2) if not df.empty else 0.0,
+            round(float(il_all["net"].fillna(0).sum()), 2) if not il_all.empty else 0.0, px_sig, _own_marks_sig())
 
 
 def _period_returns() -> dict:
@@ -496,8 +543,10 @@ def _period_returns() -> dict:
 
 
 
+from core import memo as _memo  # noqa: E402
+
 try:
-    period = _period_returns()
+    period = _memo.remember("period_returns", _results_key(), _period_returns)
 except Exception as e:                       # a return figure must never stop the page
     period = {}
     print(f"period returns failed: {e!r}")
@@ -508,15 +557,9 @@ def _monthly() -> pd.DataFrame:
     from core.period_return import monthly_history
     if df.empty:
         return pd.DataFrame()
-    key = (db.data_version(), id(eng), rep, dt.date.today(), ENTITY_VIEW, tuple(sorted(sel_accounts)),
-           round(float(df["market_value"].sum())), round(float(il_all["net"].sum())) if not il_all.empty else 0)
-    memo = st.session_state.get("_monthly_memo")
-    if memo and memo[0] == key:
-        return memo[1]
-    out = monthly_history(df, _tx_all, il_all, dt.date.today(), _price_series, _fx, _as_of, _hist_from,
-                          months=HISTORY_MONTHS, ill_history=_ill_hist, ill_flows=_ill_flows)
-    st.session_state["_monthly_memo"] = (key, out)
-    return out
+    return _memo.remember("monthly", _results_key(), lambda: monthly_history(
+        df, _tx_all, il_all, dt.date.today(), _price_series, _fx, _as_of, _hist_from,
+        months=HISTORY_MONTHS, ill_history=_ill_hist, ill_flows=_ill_flows))
 
 
 def monthly_section(which: str):
@@ -635,6 +678,10 @@ def period_breakdown(parts_of=("net_worth", "liquid")):
 
 
 def _by_account(start_d, end_d=None) -> pd.DataFrame:
+    return _memo.remember("by_account", (_results_key(), start_d, end_d), lambda: _by_account_calc(start_d, end_d))
+
+
+def _by_account_calc(start_d, end_d=None) -> pd.DataFrame:
     """Start, money in / out, gain and end from start_d to end_d (today if not given), per statement account
     and per Other-holdings account."""
     from core.period_return import PeriodReturn, illiquid_value, lines_at, liquid_return, memoized, with_illiquid
