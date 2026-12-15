@@ -156,6 +156,12 @@ def _nil_cost(r) -> bool:
     return kind in NIL_COST or kind.startswith("reversal")
 
 
+def _expired(r) -> bool:
+    """An option's closing trade with no money on or after its expiry (the bank's 'expired' line)."""
+    parts = option_parts(str(r.get("instrument_key") or ""))
+    return bool(parts) and r.get("tx_type") in ("buy", "sell") and pd.Timestamp(r["trade_date"]).date() >= parts[1]
+
+
 def _in_todays_terms(moved: list, units_now: float, mult: float) -> list:
     """Each share movement with its quantity in today's units, newest first, and whether it was a split.
     A corporate action with no money on the same holding that leaves shares both before and after it is a
@@ -315,6 +321,8 @@ def liquid_return(lines: pd.DataFrame, tx: pd.DataFrame, start: dt.date, today: 
                     f = -amt * fx                              # a purchase (negative amount) is money put in
                 elif r["tx_type"] == "corporate_action":       # spin-off, stock dividend, exchange: no money
                     continue                                   # changes hands, so it's part of the return
+                elif _expired(r):                              # an option closed at expiry for nothing: its
+                    continue                                   # end is gain or loss (any settlement is cash)
                 else:                                          # shares in or out with no money: at market value
                     p, fq = price_at(d), fx_on(ccy, d)
                     f = q_today * p * fq if pd.notna(p) and pd.notna(fq) else 0.0

@@ -242,3 +242,19 @@ def test_spin_off_and_stock_dividend_shares_are_gain_and_counted_in_their_own_un
     assert mid["units"].sum() == 100.0                     # before the stock dividend: 100, not 110
     r = liquid_return(lines, tx, dt.date(2024, 12, 31), today, ps, fx)
     assert r.flows == 0.0 and r.gain == 1100.0             # nil cost: all of it is gain
+
+
+def test_an_option_closed_at_expiry_for_nothing_is_a_loss_not_money_out():
+    import datetime as dt
+    import pandas as pd
+    from core.period_return import liquid_return
+    k = "Saxo:OPT:SPX:2025-11-21:6000:P"
+    lines = pd.DataFrame([dict(account="A", instrument_key=None, asset_class="Cash", units=0.0, quantity=0.0,
+                               quote_ccy="USD", market_value=0.0)])
+    tx = pd.DataFrame([dict(account_name="A", instrument_key=k, tx_type="buy", trade_date=dt.date(2025, 11, 21),
+                            quantity=1.0, amount=0.0, currency="USD", description="Option expired")])
+    marks = pd.Series([5.0], index=pd.to_datetime(["2025-10-31"]))        # 5 per share, 100 shares a contract
+    ps = lambda key: (marks, "USD") if key == k else (None, None)  # noqa: E731
+    fx = lambda c, d: 1.0  # noqa: E731
+    r = liquid_return(lines, tx, dt.date(2025, 10, 31), dt.date(2025, 11, 30), ps, fx)
+    assert r.flows == 0.0 and r.gain == 500.0       # the short put (−€500) ended worthless: +500, no money out
