@@ -14,6 +14,17 @@ from core.portfolio import fx_points, value_cash, value_positions
 from core.state import engine, reporting_currency
 from core.ui import table
 
+import time as _time  # noqa: E402
+
+_DEBUG = st.query_params.get("debug") == "1"      # ?debug=1: how long each part took (shown at the bottom)
+_T0, _V0, _S0 = _time.perf_counter(), db.data_version(), db.cache_stats()
+_laps: list = []
+
+
+def _lap(name: str) -> None:
+    _laps.append((name, _time.perf_counter()))
+
+
 rep = reporting_currency()
 base = rep
 SYMBOLS = {"EUR": "€", "USD": "$", "GBP": "£"}
@@ -28,10 +39,12 @@ _commentary = Background(lambda: (market.fetch_market_snapshot(), wire_summaries
 # holdings that later moved to another of your accounts (e.g. out of a closed account) aren't counted twice
 from core.transfers import positions_net_of_moves  # noqa: E402
 pos = positions_net_of_moves(eng)
+_lap("positions")
 cash = db.current_cash(eng)
 # payments to illiquid funds (private-equity feeders) are kept as illiquid holdings
 from core.payments import sync_private_funds  # noqa: E402
 sync_private_funds(eng)
+_lap("fund sync")
 manual = db.read_table(eng, db.manual_items)
 tmap = db.read_table(eng, db.ticker_map)
 ovr = db.read_table(eng, db.overrides)
@@ -119,6 +132,7 @@ ccys |= set(_tx_win["currency"].dropna()) if not _tx_win.empty else set()
 start = min(oldest - pd.Timedelta(days=7), _since - pd.Timedelta(days=10))
 closes = prices.closes_stored(eng, mapped + _sold + prices.needed_fx(ccys, rep), start.strftime("%Y-%m-%d"),
                                db_key=eng.url.render_as_string(hide_password=True))
+_lap("prices")
 
 vp = value_positions(pos, tmap, ovr, rep, closes, qccy, option_marks=marks)
 vp_all = vp                                   # before the entity filter: IRR follows shares across all accounts
@@ -151,6 +165,7 @@ with st.spinner("Loading company data…"):
     md, md_meta = market.fundamentals_cached(eng, fund_syms, force=st.session_state.pop("refresh_fund", False)) \
         if fund_syms else ({}, {"oldest": None, "with_data": 0, "total": 0, "refused": False, "still_due": 0})
 df_all = dashframe.build(vp, vc, md, marks, set(gilt_held))
+_lap("holdings")
 
 # illiquid holdings: values from Other holdings, paid in / distributions from payments and manual entries
 from core.payments import ILLIQUID, flows_as_payments, payments_with_defaults  # noqa: E402
@@ -545,6 +560,7 @@ def _period_returns() -> dict:
 
 from core import memo as _memo  # noqa: E402
 
+_lap("before returns")
 try:
     period = _memo.remember("period_returns", _results_key(), _period_returns)
 except Exception as e:                       # a return figure must never stop the page
@@ -1427,3 +1443,14 @@ with nw_tab:
                               + (sym + "%{value:,.0f}k" if SHOW else "%{percent}") + "<extra></extra>")
             fig.update_layout(height=320, margin=dict(t=40, b=0, l=0, r=0), separators=".'", showlegend=False)
             st.plotly_chart(fig)
+
+_lap("rest of page")
+if _DEBUG:
+    _S1, prev = db.cache_stats(), _T0
+    parts = []
+    for name, t in _laps:
+        parts.append(f"{name} {t - prev:.2f}s")
+        prev = t
+    st.caption(f"debug · total {_time.perf_counter() - _T0:.2f}s · " + " · ".join(parts)
+               + f" · data version {_V0}→{db.data_version()} · reads from the database {_S1['misses'] - _S0['misses']}"
+               + f", from memory {_S1['hits'] - _S0['hits']} · last writes: {' | '.join(_S1['writes']) or 'none'}")

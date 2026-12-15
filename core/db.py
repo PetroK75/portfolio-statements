@@ -1298,6 +1298,14 @@ def data_version() -> int:
     return _version[0]
 
 
+_stats = {"hits": 0, "misses": 0}
+_recent_writes: list = []          # the last statements that cleared the read cache (for ?debug=1)
+
+
+def cache_stats() -> dict:
+    return dict(_stats, writes=list(_recent_writes[-8:]))
+
+
 def clear_read_cache() -> None:
     with _cache_lock:
         _cache.clear()
@@ -1312,6 +1320,8 @@ _NO_CLEAR = _re.compile(r'^\s*(insert\s+into|update|delete\s+from)\s+"?(public"?
 def _note_writes(conn, cursor, statement, parameters, context, executemany):
     if statement.lstrip()[:8].upper().startswith(_WRITE_WORDS) and not _NO_CLEAR.match(statement):
         conn.info["wrote"] = True
+        _recent_writes.append(" ".join(statement.split())[:70])
+        del _recent_writes[:-20]
         clear_read_cache()
 
 
@@ -1332,7 +1342,9 @@ def _cached(fn):
             hit = _cache.get(key)
         if hit and now - hit[0] < READ_CACHE_SECONDS and hit[2] == _version[0]:
             v = hit[1]
+            _stats["hits"] += 1
         else:
+            _stats["misses"] += 1
             ver = _version[0]
             v = fn(engine, *args)
             with _cache_lock:
